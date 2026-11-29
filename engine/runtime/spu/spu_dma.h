@@ -848,6 +848,9 @@ static inline int mfc_do_transfer_raw(spu_context* spu, uint32_t lsa, uint64_t e
             extern void spu_lockline_unlock_mask(uint64_t);
             extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
             spu_lockguard_check(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size, "PUT");
+            { static int pst = -1; if (__builtin_expect(pst < 0, 0)) pst = (getenv("DS_TASK_PUTSTAT") || getenv("DS_FIFO_WRITERS")) ? 1 : 0;
+              if (__builtin_expect(pst, 0)) { extern void ds_task_put_note(spu_context*, const uint8_t*, const uint8_t*, uint32_t);
+                  ds_task_put_note(spu, (const uint8_t*)ea_ptr, (const uint8_t*)ls_ptr, size); } }
             uint32_t a0 = (uint32_t)ea & ~127u;
             uint32_t a1 = ((uint32_t)ea + size - 1u) & ~127u;
             int span_reserved = 0;
@@ -1073,6 +1076,9 @@ static inline int mfc_do_transfer_lean(spu_context* spu, uint32_t lsa, uint64_t 
         extern uint64_t spu_lockline_mask_range(uint32_t, uint32_t);
         extern void spu_lockline_lock_mask(uint64_t);
         extern void spu_lockline_unlock_mask(uint64_t);
+        { static int pst = -1; if (__builtin_expect(pst < 0, 0)) pst = (getenv("DS_TASK_PUTSTAT") || getenv("DS_FIFO_WRITERS")) ? 1 : 0;
+          if (__builtin_expect(pst, 0)) { extern void ds_task_put_note(spu_context*, const uint8_t*, const uint8_t*, uint32_t);
+              ds_task_put_note(spu, (const uint8_t*)ea_ptr, (const uint8_t*)ls_ptr, size); } }
         uint32_t a0 = (uint32_t)ea & ~127u;
         uint32_t a1 = ((uint32_t)ea + size - 1u) & ~127u;
         int span_reserved = 0;

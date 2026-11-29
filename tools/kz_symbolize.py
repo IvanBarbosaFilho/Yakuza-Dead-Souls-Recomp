@@ -4,7 +4,7 @@ usage: kz_symbolize.py [log]   (inside nix-shell: needs nm)"""
 import bisect, re, subprocess, sys, os
 D = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 log = sys.argv[1] if len(sys.argv) > 1 else os.path.join(D, 'work', 'logs', 'last_run_err.txt')
-bins = {'e': os.path.join(D, 'work', 'build', 'KenzanRecomp'), 'm': os.path.join(D, 'work', 'build', os.environ.get('KZ_MODULE', 'libInfamous2Game_60.so'))}
+bins = {'e': os.path.join(D, 'work', 'build', 'KenzanRecomp'), 'm': os.path.join(D, 'work', 'build', os.environ.get('KZ_MODULE', 'libInfamous2Game_60.so' if os.path.exists(os.path.join(D, 'work', 'build', 'libInfamous2Game_60.so')) else 'libInfamous2Game.so'))}
 tabs = {}
 for k, b in bins.items():
     syms = []

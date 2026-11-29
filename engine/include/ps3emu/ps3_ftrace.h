@@ -98,6 +98,11 @@ typedef struct {
     char path[1024];
     struct { uint64_t t0, t1; uint32_t lr, n; } us[PS3_FT_TIDS];   /* usleep run being merged */
     char names[PS3_FT_TIDS][28];
+    /* PS3_FTRACE_TRIGGER=<file>: the window starts when that file appears (checked every 100 ms by
+     * the hooks; the file is removed), lasting <seconds>; <start s> is then ignored */
+    char trig[1024];
+    uint64_t trig_next, secs_ns;
+    int trig_armed;
 } ps3_ft_state;
 
 PS3_FT_SHARED ps3_ft_state g_ps3_ft = { 0 };
@@ -189,8 +194,16 @@ static inline int ps3_ft_init(void)
                 s->base = ps3_ft_now();
                 s->start = s->base + (uint64_t)(start * 1e9);
                 s->end = s->start + (uint64_t)(secs * 1e9);
+                s->secs_ns = (uint64_t)(secs * 1e9);
+                const char* tg = getenv("PS3_FTRACE_TRIGGER");
+                if (tg && *tg) {
+                    snprintf(s->trig, sizeof s->trig, "%s", tg);
+                    s->start = s->end = ~0ull >> 1;      /* until the trigger file appears */
+                    s->trig_armed = 1;
+                    fprintf(stderr, "[ftrace] armed: %.1f s into %s once %s exists\n", secs, s->path, s->trig);
+                } else
+                    fprintf(stderr, "[ftrace] recording %.1f s from t=%.1f s into %s\n", secs, start, s->path);
                 atexit(ps3_ft_dump_atexit);
-                fprintf(stderr, "[ftrace] recording %.1f s from t=%.1f s into %s\n", secs, start, s->path);
                 on = 2;
             }
         }
@@ -216,6 +229,22 @@ static inline void ps3_ft_span(int kind, uint32_t who, uint32_t a, uint32_t b,
 {
     ps3_ft_state* s = &g_ps3_ft;
     if (__atomic_load_n(&s->on, __ATOMIC_RELAXED) != 2) return;
+    if (__builtin_expect(s->trig_armed == 1, 0)) {
+        const uint64_t nx = __atomic_load_n(&s->trig_next, __ATOMIC_RELAXED);
+        if (t1 >= nx && __atomic_compare_exchange_n(&s->trig_next, (uint64_t*)&nx, t1 + 100000000ull, 0,
+                                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            FILE* tf = fopen(s->trig, "r");
+            if (tf) {
+                fclose(tf); remove(s->trig);
+                const uint64_t now = ps3_ft_now();
+                s->end = now + s->secs_ns;
+                __atomic_store_n(&s->start, now, __ATOMIC_RELEASE);
+                s->trig_armed = 2;
+                fprintf(stderr, "[ftrace] triggered: recording %.1f s into %s\n", (double)s->secs_ns / 1e9, s->path);
+            }
+        }
+        return;
+    }
     if (t1 < s->start) return;
     if (t0 > s->end) { ps3_ft_dump(); return; }
     if (!(s->kinds >> (kind & 31) & 1u)) return;

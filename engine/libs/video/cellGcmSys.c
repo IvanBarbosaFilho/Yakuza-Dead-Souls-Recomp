@@ -106,6 +106,11 @@ static volatile int s_flip_lock;
  * clear+few-draws frame as a visible flicker). */
 static volatile u32 s_flip_request_count = 0;
 
+/* (Dead Souls) pacing diagnostics, printed by [kzflips]: vblank ticks made, and how many of them
+ * reached the title's vblank handler (one pending bit: ticks between two pumps merge) */
+static volatile u32 s_vbl_ticks, s_vbl_delivered;
+u32 cellGcm_vblank_ticks(void) { return s_vbl_ticks; }
+u32 cellGcm_vblank_delivered(void) { return s_vbl_delivered; }
 u32 cellGcm_flip_request_count(void)
 {
     return s_flip_request_count;
@@ -319,6 +324,12 @@ static _Atomic(u64) s_user_pending = 0;
 #define GCM_USER_PENDING_STORE(value) atomic_store(&s_user_pending, (value))
 #define GCM_USER_PENDING_TAKE() atomic_exchange(&s_user_pending, 0)
 #endif
+
+/* (Dead Souls) the queued user commands, delivered in order by ppu_gcm_pump */
+#define GCM_UQ_N 256u
+static u64 s_uq[GCM_UQ_N];
+static u32 s_uq_w, s_uq_r;
+static unsigned s_ut_pumped;   /* (Dead Souls) user commands delivered by guest-thread pumps ([gcm-user]) */
 
 /* Tile configuration (up to 15 tiles, 8 commonly used) */
 static CellGcmTileInfo s_tiles[CELL_GCM_MAX_TILE_COUNT];
@@ -597,7 +608,12 @@ u32 cellGcmSetupContext(u32 ctx_out_addr, u32 cmdSize, u32 ioSize, u32 ioAddress
     u32 cdata  = galloc ? galloc(16, 16) : 0;
     if (cdata && gwrite32) {
         gwrite32(cdata + 0x0, cmdbuf);              /* begin   */
-        gwrite32(cdata + 0x4, cmdbuf + cmdSize);    /* end     */
+        /* end: libgcm's ioAddress + cmdSize - 4 (RPCS3 _cellGcmInitBody), so the reserved
+         * 4 KB come out of cmdSize. (Dead Souls) cmdbuf + cmdSize ran the ring 4 KB past the
+         * command buffer, into the SPU pushbuffer the title keeps right after it (IO 0x800000):
+         * the recycle JUMP landed there and the RSX read the SPU's half-built buffer as the
+         * ring's tail. */
+        gwrite32(cdata + 0x4, reserved ? ioAddress + cmdSize - 4u : cmdbuf + cmdSize);    /* end */
         gwrite32(cdata + 0x8, cmdbuf);              /* current */
         /* Command-buffer-full callback: a guest OPD {func, toc} routed to
          * hle_gcm_callback -> cellGcm_fifo_recycle. Without a real callback the
@@ -795,6 +811,7 @@ void ppu_gcm_pump(void)
                    fprintf(stderr, "[gcm-pump] calls=%u vblank=%u flip=%u vcount=%u%c",
                            calls, nv, nf, s_vblank_count, 10); } }
     if ((p & 1) && s_vblank_handler_opd && g_ps3_guest_caller) {
+        s_vbl_delivered++;
         ydkj_restore_handler_opd(s_vblank_handler_opd, s_vblank_handler_code);
         g_ps3_guest_caller(s_vblank_handler_opd, (uint64_t)s_vblank_count,
                            0, 0, 0, 0, 0, 0, 0);
@@ -816,17 +833,27 @@ void ppu_gcm_pump(void)
             g_ps3_guest_caller(s_flip_handler_opd, 1, 0, 0, 0, 0, 0, 0, 0);
         }
     }
-    if (user) {
-        u32 cmd = (u32)user;
+    /* (Dead Souls) every queued command, oldest first (cellGcmQueueUserCommand: every user command
+     * goes through the queue). Only the queue: the pending marker's own value used to be handed to
+     * the handler again when the queue was already empty -- a command delivered twice, out of
+     * order or as 0, setting Dead Souls' label 0xFE0 BACK, and the FIFO's next acquire of it sat
+     * out its 50 ms bound every frame (the 60 FPS menu at 20 fps). */
+    (void)user;
+    for (;;) {
+        const u32 r = s_uq_r;
+        if (r == __atomic_load_n(&s_uq_w, __ATOMIC_ACQUIRE)) break;
+        const u64 e = __atomic_load_n(&s_uq[r & (GCM_UQ_N - 1u)], __ATOMIC_ACQUIRE);
+        if ((u32)(e >> 32) != r + 1u) break;          /* producer still writing it */
+        s_uq_r = r + 1u; s_ut_pumped++;
         if (s_user_handler_opd && g_ps3_guest_caller)
-            g_ps3_guest_caller(s_user_handler_opd, (uint64_t)cmd, 0, 0, 0, 0, 0, 0, 0);
+            g_ps3_guest_caller(s_user_handler_opd, (uint64_t)(u32)e, 0, 0, 0, 0, 0, 0, 0);
     }
     GCM_PUMP_LEAVE();
 }
 
 /* Back-compat: the old direct entry points now just mark a tick pending (so any
  * caller other than the ticker still works) -- delivery stays on the main thread. */
-void cellGcmTickVBlank(void) { s_vblank_count++; kz_vsync_vblank(); GCM_PENDING_SET(1); }
+void cellGcmTickVBlank(void) { s_vblank_count++; s_vbl_ticks++; kz_vsync_vblank(); GCM_PENDING_SET(1); }
 /* Only deliver a flip completion when a flip is actually outstanding.
  *
  * Ticking unconditionally at 60 Hz fires the guest's flip handler even when
@@ -1334,6 +1361,19 @@ static void nv3089_blit(void)
     u32 in_pitch = s_nv3089.in_fmt & 0xFFFF;
     u32 dst_pitch = s_gcm2d.pitch >> 16;
     if (!out_w || !out_h || !in_pitch || !dst_pitch) return;
+    /* (Dead Souls) DS_SKIP_MLAA_BLITS=1 (run.sh sets it while the game's MLAA is off): the frame's
+     * round trip through the Edge MLAA buffer (EA 0x41C00000..0x42000000) -- two 1024x768 surfaces
+     * copied VRAM -> XDR and back, ~12 MB of CPU copies a frame -- with nothing in between (the SPU
+     * stage has no work) and, write-back off, stale bytes on both legs. Skipped. */
+    { static int skip = -1; if (skip < 0) { const char* e = getenv("DS_SKIP_MLAA_BLITS"); skip = e && *e == '1'; }
+      if (skip) {
+          const u32 se = cellGcmResolveLocated(s_nv3089.src_dma != 0xFEED0001u, s_nv3089.in_off);
+          const u32 de = cellGcmResolveLocated(s_gcm2d.dst_dma != 0xFEED0001u, s_gcm2d.dst_offset);
+          if ((se >= 0x41C00000u && se < 0x42000000u) || (de >= 0x41C00000u && de < 0x42000000u)) {
+              static unsigned long n; if (n++ == 0) fprintf(stderr, "[ds] skipping the MLAA buffer blits (DS_SKIP_MLAA_BLITS)\n");
+              return;
+          }
+      } }
     /* The source may be a target the register-file engine drew, which exists
      * only on the GPU until it is written back: bring guest memory up to date
      * before the copies below read it. */
@@ -1738,6 +1778,10 @@ static void gcm_fifo_bad_branch(const char* kind, u32 target, u32 word)
     if (PS3_LOG_FIRST(n, 8))
         fprintf(stderr, "[cellGcmSys] FIFO %s to unmapped IO 0x%08X (word 0x%08X) "
                 "-- not taken, drain stops here\n", kind, target, word);
+    /* (Dead Souls) DS_FIFO_WRITERS=1: which SPU last wrote the words here, and when */
+    { extern void ds_fifo_writer_report(u32 io); extern u32 gcm_fifo_getoff_now(void);
+      static int fw = -1; if (fw < 0) fw = getenv("DS_FIFO_WRITERS") ? 1 : 0;
+      if (fw) ds_fifo_writer_report(gcm_fifo_getoff_now()); }
 }
 
 /* A bad branch nearly always means the walker mis-counted a method batch a few
@@ -2346,6 +2390,8 @@ void cellGcm_rsx_process_fifo(void)
     ps3_host_place_self_once(PS3_PLACE_RSX);
     { static int reg; if (!reg) { reg = 1; rsx_diag_thread_here(RSX_DIAG_WALKER); } }   /* (rsx-par2) PS3_STALL_MS */
     const uint64_t ft_t0 = PS3_FT_ON() ? ps3_ft_now() : 0;
+    uint64_t ft_c0 = 0;   /* (Dead Souls) the span's b = the thread's CPU us inside it (wall vs work) */
+    if (ft_t0) { struct timespec c; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c); ft_c0 = (uint64_t)c.tv_sec * 1000000ull + (uint64_t)c.tv_nsec / 1000u; }
     s_drain_in_ms = ps3_ms_now();
 #if !defined(_WIN32)
     /* GCM_FLIP_STATS: a drain of 250 ms or more says how much of it this
@@ -2379,7 +2425,9 @@ void cellGcm_rsx_process_fifo(void)
     if (ft_t0) {
         const uint64_t t1 = ps3_ft_now();
         if (t1 - ft_t0 >= ps3_ft_min_ns())
-            ps3_ft_span(PS3_FT_DRAIN, 0, (uint32_t)s_sema_live, 0, ft_t0, t1);
+        { struct timespec c; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c);
+          const uint64_t c1 = (uint64_t)c.tv_sec * 1000000ull + (uint64_t)c.tv_nsec / 1000u;
+            ps3_ft_span(PS3_FT_DRAIN, 0, (uint32_t)s_sema_live, (uint32_t)(c1 - ft_c0), ft_t0, t1); }
     }
 }
 
@@ -2889,6 +2937,15 @@ walk_more:
              * the method, so the next pass re-reads it -- which is what the hardware does
              * while it waits. Semaphore offsets index the same label window
              * cellGcmGetLabelAddress hands out. */
+            /* (Dead Souls) GCM_SEMA_TRACE also lists NV406E_SET_CONTEXT_DMA_SEMAPHORE (0x60):
+             * which memory the semaphore offsets index (labels / main memory). */
+            if (subch == 0 && method == 0x60u && count) {
+                static int cn = 0, ccap = -1;
+                if (ccap < 0) { const char* e = getenv("GCM_SEMA_TRACE"); ccap = e ? atoi(e) : 0; }
+                u32 dea0 = gcm_io2ea(s_fifo_getoff + 4);
+                if (ccap && dea0 && PS3_LOG_FIRST(cn, ccap))
+                    fprintf(stderr, "[SEMA] m=0x60 ctxdma=0x%08X\n", vm_read32(dea0));
+            }
             if (subch == 0 && (method == 0x64u || method == 0x68u || method == 0x6Cu)) {
                 int sem_blocked = 0;
                 for (u32 i = 0; i < count; i++) {
@@ -3230,7 +3287,24 @@ walk_more:
                     }
                     if (s_flip_pending) break;   /* a flip request arrived: end the drain, the frame clock presents */
                     if ((n & 7u) == 0u && (rsx_split_idle() || ps3_ms_now() - s_drain_in_ms >= 8)) break;
-                    for (int i = 0; i < 8; i++) YieldProcessor();
+                    /* (Dead Souls, 2026-11-27) spin only briefly, then sleep in short steps: the pure spin
+                     * (up to 8 ms a drain, many times a frame) was ~80% of this thread in the heavy fight,
+                     * ~11% of a core spent comparing two words. PS3_RSX_WALKON_SPIN=<polls> (default 64,
+                     * ~5-10 us) before sleeping, PS3_RSX_WALKON_SLEEP_US=<us> (default 50) per step;
+                     * SPIN=-1 = the old pure spin. Timing only: the same checks, the same words. */
+                    static int wo_spin = -2, wo_sleep_us = 50;
+                    if (__builtin_expect(wo_spin == -2, 0)) {
+                        const char* e = getenv("PS3_RSX_WALKON_SPIN"); wo_spin = e ? atoi(e) : 64;
+                        const char* f = getenv("PS3_RSX_WALKON_SLEEP_US"); if (f && atoi(f) > 0) wo_sleep_us = atoi(f);
+                    }
+                    if (wo_spin < 0 || n < (unsigned)wo_spin) { for (int i = 0; i < 8; i++) YieldProcessor(); }
+                    else {
+#ifdef _WIN32
+                        SwitchToThread();
+#else
+                        struct timespec ts = { 0, (long)wo_sleep_us * 1000L }; nanosleep(&ts, NULL);
+#endif
+                    }
                 }
                 rsx_tc_count(TCC_WALKON_US, ps3_qpc_us() - t0);
                 if (go) {
@@ -3445,8 +3519,11 @@ static u32 gcm_ea2io(u32 ea)
     return ((u32)io_page << 20) | (ea & 0xFFFFFu);
 }
 
+void ppu_gcm_pump(void);
+static int s_recycle_full;   /* (Dead Souls) this recycle waits the old way (walker near begin) */
 void cellGcm_fifo_recycle(u32 ctx_ea)
 {
+    s_recycle_full = 0;
     if (!ctx_ea) return;
     u32 begin   = vm_read32(ctx_ea + 0x0);
     u32 current = vm_read32(ctx_ea + 0x8);
@@ -3480,7 +3557,21 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
             atomic_thread_fence(memory_order_release);
             vm_write32(GCM_CONTROL_GUEST_ADDR + 0, io_cur);      /* put = current */
             int fs = 0;
-            for (; fs < 2000 && gcm_ea2io(g_gcm_fifo_drained_ea) != io_cur; fs++) Sleep(1);
+            /* (Dead Souls) pump while waiting: the walker may sit on a semaphore the title's
+             * user handler releases, and that handler runs from this thread's pump.
+             * GCM_RECYCLE_FULL_DRAIN=0 (default here): no wait for the walker to reach `current`
+             * -- libgcm's callback (RPCS3 cellGcmCallback) only keeps the title from writing over
+             * what the RSX has not read yet, i.e. waits while `get` is inside the region it is
+             * about to hand back. The walker is at the ring's tail (often parked on a self-JUMP
+             * the title patches only after this callback returns): waiting for it cost 2 s, and
+             * the drain wait below 2 s more -- the 4-second freezes. */
+            static int full_env = -1;
+            if (full_env < 0) { const char* e = getenv("GCM_RECYCLE_FULL_DRAIN"); full_env = e ? atoi(e) : 0; }
+            int full = full_env;
+            { const u32 io_d0 = gcm_ea2io(g_gcm_fifo_drained_ea);   /* walker near begin (boot): as before */
+              if (io_d0 != 0xFFFFFFFFu && io_d0 >= io_begin && io_d0 < io_begin + 0x10000u) full = 2; }
+            for (; full && fs < 2000 && gcm_ea2io(g_gcm_fifo_drained_ea) != io_cur; fs++) { ppu_gcm_pump(); Sleep(1); }
+            s_recycle_full = full;
             if (s_recdbg || fs >= 100)
                 fprintf(stderr, "[kz-flush] put %05X -> %05X: waited %d ms, drained=%05X getoff=%05X%s\n",
                         vm_read32(GCM_CONTROL_GUEST_ADDR + 4), io_cur, fs, gcm_ea2io(g_gcm_fifo_drained_ea), s_fifo_getoff,
@@ -3500,7 +3591,70 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
     /* Wait (bounded ~2s) for the walker to consume the tail + take the jump so
      * no commands are lost; a stalled ticker degrades to dropped commands. */
     int spins = 0;
-    while (g_gcm_fifo_drained_ea != begin && spins < 2000) { Sleep(1); spins++; }
+    /* (Dead Souls) wait only while the walker is in the first 64 KB the title writes next
+     * (and not idle there: get == put == begin is an RSX waiting for those commands) */
+    /* (Dead Souls) GCM_RECYCLE_SAFE (default 1): the 64 KB rule below let the title lap a walker that
+     * was behind in the MIDDLE of the ring -- the title then writes the whole 8 MB ring from `begin`
+     * again and, with the RSX thread the slowest link (heavy map), overwrote commands not read yet:
+     * vertex floats where a header belonged, "FIFO JUMP to unmapped IO", a frozen game (2026-11-27,
+     * twice). The hardware never laps: wait until the walker has consumed the old lap (it took the
+     * JUMP to `begin`, or stands on it), but not on the two waits the title itself must end -- a
+     * self-JUMP park it patches after this callback, or an ACQUIRE held past 20 ms -- the 4-second
+     * freezes of the plain full wait. Bounded at 2 s as before. Every 10 s: waits, time, reasons. */
+    static int s_rc_safe = -1;
+    if (s_rc_safe < 0) { const char* e = getenv("GCM_RECYCLE_SAFE"); s_rc_safe = !(e && *e == '0'); }
+    int rc_safe_done = 0;   /* the safe wait ran: the 64 KB wait below would only wait 2 s on a walker
+                             * idle at `begin` for the commands this very thread is about to write */
+    if (s_rc_safe && !s_recycle_full && io_begin != 0xFFFFFFFFu) {
+        rc_safe_done = 1;
+        static unsigned long rs_n, rs_wait, rs_us, rs_park, rs_sema, rs_tmo, rs_park_seen; static unsigned long long rs_t0;
+        /* (2026-11-27, second look) a self-JUMP park in Dead Souls is a HOLE the SPU (gs_task) fills with its
+         * command block and then patches -- the title has already written more commands AFTER it, unread.
+         * Releasing the title at once on a park (the rule taken from titles whose own thread patches the
+         * park after this callback) let it lap those: the corruption seen ~100 releases / 10 s in fights.
+         * Now a park is waited for like any backlog, and the title is released only if the park stands
+         * GCM_RECYCLE_PARK_MS (default 200): a park only the title itself can patch. */
+        static int park_ms_max = -1;
+        if (park_ms_max < 0) { const char* e = getenv("GCM_RECYCLE_PARK_MS"); park_ms_max = e ? atoi(e) : 200; }
+        unsigned long long park_t0 = 0; int park_seen = 0;
+        const unsigned long long t0 = ps3_ms_now();
+        const u32 io_cur = gcm_ea2io(current);
+        int why = 0, sema_ms = 0, waited = 0;
+        for (;;) {
+            const u32 io_d = gcm_ea2io(g_gcm_fifo_drained_ea);
+            if (io_d == io_begin || io_d == io_cur || io_d == 0xFFFFFFFFu) break;   /* old lap consumed */
+            if (s_park_off && s_park_off == s_fifo_getoff) {                       /* parked on a hole */
+                if (!park_t0) { park_t0 = ps3_ms_now(); park_seen = 1; }
+                if (ps3_ms_now() - park_t0 >= (unsigned long long)park_ms_max) { why = 1; break; }   /* title patches */
+            } else park_t0 = 0;
+            if (s_sema_live) { if (++sema_ms > 20) { why = 2; break; } } else sema_ms = 0;
+            if (ps3_ms_now() - t0 >= 2000) { why = 3; break; }
+            waited = 1;
+            ppu_gcm_pump(); Sleep(1);
+        }
+        rs_n++; rs_wait += waited; rs_us += (unsigned long)(ps3_ms_now() - t0);
+        rs_park += why == 1; rs_sema += why == 2; rs_tmo += why == 3; rs_park_seen += park_seen && why != 1;
+        const unsigned long long now = ps3_ms_now();
+        if (!rs_t0) rs_t0 = now;
+        if (now - rs_t0 >= 10000) {
+            fprintf(stderr, "[recycle] 10 s: %lu recycles, %lu waited (%lu ms total), parks waited out %lu, "
+                            "released by park timeout %lu, acquire %lu, timeout %lu\n",
+                    rs_n, rs_wait, rs_us, rs_park_seen, rs_park, rs_sema, rs_tmo);
+            rs_n = rs_wait = rs_us = rs_park = rs_sema = rs_tmo = rs_park_seen = 0; rs_t0 = now;
+        }
+    }
+    if (!rc_safe_done) { const int full = s_recycle_full;
+      if (full) while (g_gcm_fifo_drained_ea != begin && spins < 2000) { ppu_gcm_pump(); Sleep(1); spins++; }
+      else while (spins < 2000) {
+          const u32 d = g_gcm_fifo_drained_ea;
+          const u32 io_d = gcm_ea2io(d), io_put = vm_read32(GCM_CONTROL_GUEST_ADDR + 0);
+          (void)io_put;
+          /* the walker in the first 64 KB the title writes next: wait for it, as before (at boot it
+           * sits parked at begin and leaves within the 2 s); anywhere else (the ring's tail, often
+           * parked on a self-JUMP the title patches after this callback) nothing is overwritten */
+          if (io_d == 0xFFFFFFFFu || io_d < io_begin || io_d >= io_begin + 0x10000u) break;
+          ppu_gcm_pump(); Sleep(1); spins++;
+      } }
     if (spins >= 2000) {
         static int warned = 0;
         if (PS3_LOG_FIRST(warned, 4))
@@ -3625,6 +3779,36 @@ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
         return CELL_GCM_ERROR_INVALID_VALUE;
 
 
+    /* (Dead Souls) PS3_FLIP_LIMIT=1: at most one flip per vblank, as RPCS3's frame limiter and the
+     * display queue do. Dead Souls flips from its main thread (_cellGcmSetFlipCommandWithWaitLabel,
+     * flip mode HSYNC) and its 60 FPS patch counts on that limit: with none, light scenes ran at up
+     * to 118 flips a second and everything frame-timed (walking, the partner) went twice as fast
+     * ("some game elements will be 2x speed"). A second flip in the same vblank waits here, on the
+     * title's thread, for the next one (50 ms at most), delivering the GCM callbacks meanwhile.
+     * Below 60 fps every flip falls in a vblank of its own: nothing waits. */
+    /* (Dead Souls) and the in-FIFO flips (_cellGcmSetFlipCommand into the title's ring): in the
+     * heavy map 4229 of 4231 flips came that way, 1220 of them under 8 ms after the previous --
+     * up to 117 a second, every second frame drawn by the RSX thread (the bottleneck) and dropped
+     * by the 60 fps present. PS3_FLIP_LIMIT_FIFO=0: only the import flips, as before. */
+    static int lim_fifo = -1;
+    if (lim_fifo < 0) { const char* e = getenv("PS3_FLIP_LIMIT_FIFO"); lim_fifo = !(e && *e == '0'); }
+    if (!in_fifo || lim_fifo) {
+        static int lim = -1; if (lim < 0) { const char* e = getenv("PS3_FLIP_LIMIT"); lim = e && *e == '1'; }
+        static volatile u32 s_last_flip_vbl = 0xFFFFFFFFu;
+        if (lim && s_vbl_ticks == s_last_flip_vbl) {
+            extern void ppu_gcm_pump(void);
+            const u64 t0 = get_timestamp_ns();
+            while (s_vbl_ticks == s_last_flip_vbl && get_timestamp_ns() - t0 < 50000000ull) {
+                ppu_gcm_pump();
+#ifdef _WIN32
+                Sleep(0);
+#else
+                struct timespec ts = { 0, 250000 }; nanosleep(&ts, NULL);
+#endif
+            }
+        }
+        s_last_flip_vbl = s_vbl_ticks;
+    }
     /* in_fifo: the flip sits in the command stream as a GCM_FLIP_MARKER, and
      * the drain does this half when it reaches it (see the 0xFEAD case). */
     if (!in_fifo) {
@@ -4720,10 +4904,135 @@ void cellGcmSetUserCommand(u32 cmd)
 /* Called when a FIFO consumer retires a user-interrupt method. Publishing
  * the cause and pending marker is atomic; guest code runs later in the pump.
  * Like the driver cause register, multiple pending commands coalesce. */
+/* (Dead Souls) is a user handler registered through the HLE cellGcmSetUserHandler? */
+int cellGcm_hle_user_handler_set(void) { return s_user_handler_opd != 0; }
+
+/* (Dead Souls) the user-command "interrupt thread". On hardware the user handler runs on the GCM
+ * interrupt thread the moment the RSX reaches the command; here it waited for some guest thread to
+ * reach an HLE call or a timer sleep (ppu_gcm_pump). Dead Souls' handler writes label 0xFE0 = the
+ * argument and sends an event to the threads that wait for it, and the FIFO acquires that label
+ * next -- with every guest thread asleep waiting for that very event (the 60 FPS patch's menu)
+ * each frame sat out the 50 ms acquire bound: 20 fps. This host thread delivers the queued user
+ * commands as they arrive (ppu_guest_call runs on a host thread, as the vblank ticker's do).
+ * GCM_USER_THREAD=0: only the pumps deliver them, as before. */
+static int gcm_user_thread_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("GCM_USER_THREAD"); on = !(e && *e == '0'); }
+    return on;
+}
+/* deliver every queued user command; 0 when another pump holds the lock (retry) */
+/* (Dead Souls) every 5 s: what the user-command thread did -- deliveries, rounds it found the pump
+ * taken by a guest thread, the slowest handler call and the longest a command waited (ms) */
+static unsigned s_ut_deliv, s_ut_busy;
+static double s_ut_slow_ms, s_ut_wait_ms, s_ut_t0, s_ut_kick_t;
+static double gcm_ut_now_ms(void)
+{
+#ifdef _WIN32
+    LARGE_INTEGER f, c; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c);
+    return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
+#else
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+#endif
+}
+static void gcm_ut_report(void)
+{
+    const double now = gcm_ut_now_ms();
+    if (s_ut_t0 == 0) s_ut_t0 = now;
+    if (now - s_ut_t0 < 5000.0) return;
+    fprintf(stderr, "[gcm-user] 5 s: %u delivered by the thread, %u by guest pumps, %u busy rounds; "
+                    "slowest handler %.1f ms, longest wait %.1f ms\n",
+            s_ut_deliv, s_ut_pumped, s_ut_busy, s_ut_slow_ms, s_ut_wait_ms);
+    s_ut_deliv = s_ut_busy = s_ut_pumped = 0; s_ut_slow_ms = s_ut_wait_ms = 0; s_ut_t0 = now;
+}
+static int gcm_user_deliver(void)
+{
+    if (!GCM_PUMP_TRY_ENTER()) { s_ut_busy++; return 0; }
+    (void)GCM_USER_PENDING_TAKE();   /* taken here: a pump must not re-deliver the last one */
+    for (;;) {
+        const u32 r = s_uq_r;
+        if (r == __atomic_load_n(&s_uq_w, __ATOMIC_ACQUIRE)) break;
+        const u64 e = __atomic_load_n(&s_uq[r & (GCM_UQ_N - 1u)], __ATOMIC_ACQUIRE);
+        if ((u32)(e >> 32) != r + 1u) break;
+        s_uq_r = r + 1u;
+        const double t = gcm_ut_now_ms();
+        if (s_ut_kick_t > 0 && t - s_ut_kick_t > s_ut_wait_ms) s_ut_wait_ms = t - s_ut_kick_t;
+        if (s_user_handler_opd && g_ps3_guest_caller)
+            g_ps3_guest_caller(s_user_handler_opd, (uint64_t)(u32)e, 0, 0, 0, 0, 0, 0, 0);
+        const double d = gcm_ut_now_ms() - t;
+        if (d > s_ut_slow_ms) s_ut_slow_ms = d;
+        s_ut_deliv++;
+    }
+    gcm_ut_report();
+    GCM_PUMP_LEAVE();
+    return 1;
+}
+#ifdef _WIN32
+static HANDLE s_uthr_ev;
+static DWORD WINAPI gcm_user_thread(LPVOID a)
+{
+    (void)a;
+    for (;;) {
+        WaitForSingleObject(s_uthr_ev, 5);
+        while (s_uq_r != __atomic_load_n(&s_uq_w, __ATOMIC_ACQUIRE))
+            if (!gcm_user_deliver()) Sleep(0);
+    }
+    return 0;
+}
+static void gcm_user_thread_kick(void)
+{
+    static volatile LONG started = 0;
+    if (!started && InterlockedCompareExchange(&started, 1, 0) == 0) {
+        s_uthr_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+        CloseHandle(CreateThread(NULL, 0, gcm_user_thread, NULL, 0, NULL));
+    }
+    if (s_uthr_ev) SetEvent(s_uthr_ev);
+}
+#else
+#include <pthread.h>
+#include <sched.h>
+static pthread_mutex_t s_uthr_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t s_uthr_cv = PTHREAD_COND_INITIALIZER;
+static int s_uthr_sig;
+static void* gcm_user_thread(void* a)
+{
+    (void)a;
+    for (;;) {
+        pthread_mutex_lock(&s_uthr_mu);
+        if (!s_uthr_sig) {
+            struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 5000000; if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+            pthread_cond_timedwait(&s_uthr_cv, &s_uthr_mu, &ts);
+        }
+        s_uthr_sig = 0;
+        pthread_mutex_unlock(&s_uthr_mu);
+        while (s_uq_r != __atomic_load_n(&s_uq_w, __ATOMIC_ACQUIRE))
+            if (!gcm_user_deliver()) sched_yield();
+    }
+    return NULL;
+}
+static void gcm_user_thread_kick(void)
+{
+    static int started = 0;
+    if (!__atomic_exchange_n(&started, 1, __ATOMIC_ACQ_REL)) {
+        pthread_t t; pthread_create(&t, NULL, gcm_user_thread, NULL); pthread_detach(t);
+    }
+    pthread_mutex_lock(&s_uthr_mu); s_uthr_sig = 1; pthread_cond_signal(&s_uthr_cv); pthread_mutex_unlock(&s_uthr_mu);
+}
+#endif
+
 void cellGcmQueueUserCommand(u32 cmd)
 {
     GCM_USER_STORE(cmd);
+    /* (Dead Souls) In order, every one: the title's handler writes a label to the
+     * command's argument and the FIFO acquires each value in turn, so two commands
+     * coalesced into the last one left the first acquire unsatisfiable (it gave up
+     * and the RSX read a half-built SPU pushbuffer). */
+    const u32 w = __atomic_fetch_add(&s_uq_w, 1u, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&s_uq[w & (GCM_UQ_N - 1u)], ((u64)(w + 1u) << 32) | cmd, __ATOMIC_RELEASE);
     GCM_USER_PENDING_STORE((1ULL << 32) | cmd);
+    if (s_user_handler_opd && gcm_user_thread_on()) { s_ut_kick_t = gcm_ut_now_ms(); gcm_user_thread_kick(); }
 }
 
 /* Invalidate a tile region (unbind + clear) */
@@ -4878,3 +5187,6 @@ void cellGcm_syscall_set_fifo(u32 put, u32 get)
     s_fifo_getoff  = get;
     s_fifo_calloff = 0;
 }
+
+/* (Dead Souls) the walker's position, for diagnostics declared before s_fifo_getoff */
+u32 gcm_fifo_getoff_now(void) { return s_fifo_getoff; }

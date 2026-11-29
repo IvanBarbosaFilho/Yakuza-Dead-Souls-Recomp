@@ -62,11 +62,22 @@ int rsx_draw_engine_ready(void);
 
 void (*g_rsx_drain_end_hook)(void);   /* rsx_split.h */
 
+#if defined(_WIN32) || defined(__linux__)   /* (Dead Souls) Linux too, through the engine's win32_compat */
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <intrin.h>
 #pragma comment(lib, "synchronization.lib")   /* WaitOnAddress / WakeByAddressSingle */
+#define SP_A64 __declspec(align(64))
+#define SP_TLS __declspec(thread)
+#define SP_THREAD_ID(h) ((unsigned long)GetThreadId(h))
+#else
+#include "../../runtime/platform/win32_compat.h"
+#include <x86intrin.h>
+#define SP_A64 __attribute__((aligned(64)))
+#define SP_TLS __thread
+#define SP_THREAD_ID(h) 0ul
+#endif
 #include "../../runtime/platform/host_place.h"
 
 _Static_assert(offsetof(rsx_dispatch, vp) == offsetof(rsx_dispatch, regs) + sizeof(u32) * RSX_DSP_NUM_REGS,
@@ -111,13 +122,13 @@ static u64 s_sp_dirty[RSX_DSP_DIRTY_WORDS + 1];
 static u64 s_sp_lbl[SP_LBL_WORDS];
 static u64 s_sp_lbl_any;
 u32 gcm_label_base(void);   /* cellGcmSys.c: the label window's guest address */
-static __declspec(align(64)) volatile LONG64 s_sp_w;     /* published write position (walker) */
-static __declspec(align(64)) volatile LONG64 s_sp_r;     /* consumed position (exec thread) */
-static __declspec(align(64)) volatile LONG   s_sp_bsleep; /* the exec thread is (about to be) asleep */
-static __declspec(align(64)) volatile LONG   s_sp_await;  /* the walker waits for s_sp_r */
+static SP_A64 volatile LONG64 s_sp_w;     /* published write position (walker) */
+static SP_A64 volatile LONG64 s_sp_r;     /* consumed position (exec thread) */
+static SP_A64 volatile LONG   s_sp_bsleep; /* the exec thread is (about to be) asleep */
+static SP_A64 volatile LONG   s_sp_await;  /* the walker waits for s_sp_r */
 /* (track C) PS3_RSX_SPWAKE: the position the waiting walker needs s_sp_r to reach (written
  * before s_sp_await is raised); 0 = wake at every END as before */
-static __declspec(align(64)) volatile LONG64 s_sp_await_tgt;
+static SP_A64 volatile LONG64 s_sp_await_tgt;
 static int s_sp_wake_tgt = -1;
 
 extern u32 g_rsx_dsp_tex_gen, g_rsx_dsp_misc_gen;
@@ -142,9 +153,10 @@ static inline u64 sp_load_r(void) { return (u64)__atomic_load_n(&s_sp_r, __ATOMI
  * its stack that fall in the exe's code (exe+offset, resolved offline with the
  * PDB). The target is suspended only for the register read and an 8 KB stack
  * copy: nothing that takes a lock or allocates runs while it is stopped. */
+#ifdef _WIN32
 static const char* const s_diag_name[RSX_DIAG_N] = { "walker", "rsx_exec", "rsx_vk_record" };
 static struct { HANDLE h; DWORD tid; const char* volatile what; volatile ULONGLONG since; } s_diag[RSX_DIAG_N];
-static __declspec(thread) int t_diag_who = -1;
+static SP_TLS int t_diag_who = -1;
 int (*g_rsx_diag_backend)(char* buf, int size);   /* rsx_split.h */
 
 void rsx_diag_thread_here(int who)
@@ -240,6 +252,12 @@ int rsx_stall_snapshot(char* buf, int size)
     }
     return k;
 }
+#else   /* Linux: the stall snapshot reads other threads' contexts -- Windows only */
+int (*g_rsx_diag_backend)(char* buf, int size);
+void rsx_diag_thread_here(int who) { (void)who; }
+void rsx_diag_wait(const char* what) { (void)what; }
+int  rsx_stall_snapshot(char* buf, int size) { (void)buf; (void)size; return 0; }
+#endif
 
 /* ---- the walker's side ------------------------------------------------- */
 
@@ -593,13 +611,15 @@ static int sp_init(void)
     s_sp.thread = CreateThread(NULL, 0, sp_exec_thread, NULL, 0, NULL);
     if (!s_sp.thread) goto fail;
     SetThreadPriority(s_sp.thread, GetThreadPriority(GetCurrentThread()));
+#ifdef _WIN32
     { typedef HRESULT (WINAPI *set_desc_fn)(HANDLE, PCWSTR);
       set_desc_fn sd = (set_desc_fn)(void*)GetProcAddress(GetModuleHandleA("kernel32.dll"), "SetThreadDescription");
       if (sd) sd(s_sp.thread, L"rsx_exec"); }
+#endif
     s_sp.inited = 1;
     fprintf(stderr, "[rsx split] draw engine on its own thread (hosttid %lu), FIFO walker + dispatch on hosttid %lu, %u MB ring "
                     "(PS3RECOMP_RSX_SPLIT=0 = one thread)\n",
-            (unsigned long)GetThreadId(s_sp.thread), (unsigned long)GetCurrentThreadId(), SP_RING >> 20);
+            SP_THREAD_ID(s_sp.thread), (unsigned long)GetCurrentThreadId(), SP_RING >> 20);
     return 1;
 fail:
     fprintf(stderr, "[rsx split] could not start (memory or thread): one thread, as before\n");

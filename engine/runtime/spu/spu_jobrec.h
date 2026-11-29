@@ -35,6 +35,8 @@ struct spu_context;
 #define SPU_JOBREC_RECORD 1
 #define SPU_JOBREC_REPLAY 2
 #define SPU_JOBREC_STATS  4
+#define SPU_JOBREC_IBSEG 16   /* (Dead Souls) segments opened/closed by indirect branches: the hooks on for a window */
+#define SPU_JOBREC_TRACE  8   /* (Dead Souls) DS_GSTRACE: the dynamic trace of one SPU image (spu_jobrec.c) */
 extern volatile int g_spu_jobrec_mode;
 
 /* spu_indirect_branch: a job call is run (wrapped) here; 1 = done, the caller returns. */

@@ -955,7 +955,10 @@ volatile unsigned g_spu_putllc_sync_hit = 0;
  * needs no lock on the line it leaves. */
 #define RESV_VALID(c)       SPU_RESV_VALID(c)
 #define RESV_EA(c)          SPU_RESV_EA(c)
-#define RESV_SET(c, ea, v)  SPU_RESV_SET((c), (ea), (v))
+/* (Dead Souls) a published reservation is copied into the notifiers' packed mirror first (spu_coherency.c) */
+extern void spu_coh_resv_mirror_set(spu_context* c, uint64_t word);
+#define RESV_SET(c, ea, v)  do { if (v) spu_coh_resv_mirror_set((c), SPU_RESV_PACK((ea), (v))); \
+                                 SPU_RESV_SET((c), (ea), (v)); } while (0)
 #define RESV_DROP(c)        SPU_RESV_DROP(c)
 
 /* A transaction that WRITES `ea`'s line holds its stripe. */
@@ -1221,11 +1224,59 @@ static int spu_mfc_atomic_body(spu_context* ctx, uint32_t cmd)
              * the snapshot may be stale and unannounced, so read again. */
             if (spu_lockline_read_valid(ea, q) || !RESV_VALID(ctx)) break;
           } }
+        /* (Dead Souls) PS3_SPU_LLAR_PARK (default 1): an SPU that GETLLARs the same line and reads the
+         * same 128 bytes 256 times in a row is polling it (the SPURS kernels' idle loops: two million
+         * GETLLARs a second each in Dead Souls, a whole core apiece). It now sleeps until the line is
+         * written (the write breaks this reservation, and every notifier wakes the SPU's channel
+         * condition variable), a channel producer wakes it, or 1 ms passes. What it then reads is what
+         * it would have read on any later poll. 0 = poll as before. */
+        { static int s_park = -1;
+          if (__builtin_expect(s_park < 0, 0)) { const char* e = getenv("PS3_SPU_LLAR_PARK"); s_park = !(e && *e == '0'); }
+          /* the kernels poll a few lines in turn: the last 8 lines read, each with the bytes it held */
+          enum { PK_N = 8 };
+          static SPU_THREAD_LOCAL uint32_t t_pk_ea[PK_N]; static SPU_THREAD_LOCAL unsigned t_pk_n, t_pk_rr;
+          /* the two last values of each: a lock taken and released with nothing to do between
+           * (the job-chain policy's idle loop) makes the line alternate A, B, A, B */
+          static SPU_THREAD_LOCAL uint8_t t_pk_line[PK_N][2][MFC_ATOMIC_LINE];
+          static _Atomic unsigned long s_pk_sleeps; static _Atomic unsigned long long s_pk_t0;
+          if (s_park && RESV_VALID(ctx)) {
+              int k = -1;
+              for (int i = 0; i < PK_N; i++) if (t_pk_ea[i] == ea) { k = i; break; }
+              if (k >= 0 && (!memcmp(ls, t_pk_line[k][0], MFC_ATOMIC_LINE) ||
+                             !memcmp(ls, t_pk_line[k][1], MFC_ATOMIC_LINE))) {
+                  if (++t_pk_n >= 256) {
+                      { static int st = -1; if (st < 0) st = getenv("DS_WAKESTAT") ? 1 : 0;
+                        if (st) { s_pk_sleeps++; const unsigned long long now = spu_host_ns();
+                            if (!s_pk_t0) s_pk_t0 = now;
+                            if (now - s_pk_t0 >= 5000000000ull) {
+                                fprintf(stderr, "[ds-wake] GETLLAR park: %lu sleeps/s\n", s_pk_sleeps / 5);
+                                s_pk_t0 = now; s_pk_sleeps = 0; } } }
+                      __atomic_store_n(&ctx->coh_parked, 1, __ATOMIC_SEQ_CST);
+                      __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                      AcquireSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
+                      if (RESV_VALID(ctx) && RESV_EA(ctx) == ea && !__atomic_load_n(&ctx->stop_request, __ATOMIC_RELAXED) &&
+                          gm_equal(mem, ctx->resv_line, MFC_ATOMIC_LINE))
+                          SleepConditionVariableSRW((CONDITION_VARIABLE*)&ctx->ch_wait_cv, (SRWLOCK*)&ctx->ch_wait_lock, 1, 0);
+                      ReleaseSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
+                      __atomic_store_n(&ctx->coh_parked, 0, __ATOMIC_RELEASE);
+                  }
+              } else {
+                  t_pk_n = 0;
+                  if (k < 0) {
+                      k = (int)(t_pk_rr++ % PK_N); t_pk_ea[k] = ea;
+                      memcpy(t_pk_line[k][1], ls, MFC_ATOMIC_LINE);
+                  } else memcpy(t_pk_line[k][1], t_pk_line[k][0], MFC_ATOMIC_LINE);
+                  memcpy(t_pk_line[k][0], ls, MFC_ATOMIC_LINE);
+              }
+          } }
         /* MFC_RdAtomicStat after a GETLLAR reads 4 (GETLLAR complete), not 0:
          * Havok's SPU allocator (GH3 collide task, LS 0xA66C) re-issues the
          * GETLLAR until that bit is set, and spun forever on 0. PUTLLUC is 2. */
         ctx->atomic_stat = 4;
-        ctx->dbg_getllar++;
+        /* only SPU_PUTLLC_WHY's report reads it: counted only then (it shares the cache line
+         * the other SPUs write to break this one's reservation) */
+        { static int s_why = -1; if (__builtin_expect(s_why < 0, 0)) s_why = getenv("SPU_PUTLLC_WHY") ? 1 : 0;
+          if (s_why) ctx->dbg_getllar++; }
         /* A GETLLAR re-issued millions of times on one line is an SPU spin-wait
          * that nobody is releasing (a ticket lock, a counter barrier). Say so
          * once per line with the line's head, so the stuck word is visible
@@ -1297,7 +1348,9 @@ static int spu_mfc_atomic_body(spu_context* ctx, uint32_t cmd)
         return 1;
 
     case MFC_PUTLLC_CMD:
-        __atomic_fetch_add(&g_spu_putllc_count, 1u, __ATOMIC_RELAXED);   /* read by the PM flow trace */
+        /* (2026-11-26) g_spu_putllc_count is no longer counted: nothing reads it (the PM flow trace
+         * that did is gone), and one atomic add on one global line from every SPU's every PUTLLC
+         * was 14% of this function in a Dead Souls fight -- the line bounced between the cores. */
         { extern uint32_t g_barrier_sync_watch;
           uint32_t b = g_barrier_sync_watch;
           if (b && (ea & ~127u) == (b & ~127u)) g_spu_putllc_sync_hit++;
@@ -1326,6 +1379,29 @@ static int spu_mfc_atomic_body(spu_context* ctx, uint32_t cmd)
             gm_equal(mem, ctx->resv_line, MFC_ATOMIC_LINE)) {
             { extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
               spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLC"); }
+            /* (Dead Souls) DS_WAKESTAT: how many committed lines change no byte */
+            { static int on = -1; if (on < 0) on = getenv("DS_WAKESTAT") ? 1 : 0;
+              if (on) { static _Atomic unsigned long n, same; static _Atomic unsigned long long t0;
+                  const int eq = !memcmp(mem, ls, MFC_ATOMIC_LINE);
+                  n++; if (eq) same++;
+                  const unsigned long long now = spu_host_ns();
+                  if (!t0) t0 = now;
+                  if (now - t0 >= 5000000000ull) {
+                      fprintf(stderr, "[ds-wake] PUTLLC: %lu/s committed, %lu%% wrote the line unchanged\n",
+                              n / 5, n ? same * 100 / n : 0);
+                      t0 = now; n = same = 0;
+                  } } }
+            /* (Dead Souls) PS3_SPU_PUTLLC_QUIET (default 1): a PUTLLC that changes no byte succeeds
+             * but writes nothing and breaks no peer's reservation. Half of the ~1.7 million PUTLLCs a
+             * second in Dead Souls rewrite the SPURS control line unchanged; each woke the other SPURS
+             * kernels, which re-ran their workload selection (40,000 fruitless wakes a second per SPU,
+             * a third of every SPU's time and most of the fan noise). A peer woken by it could only
+             * re-read the bytes it already holds: every outcome of a compare-and-swap algorithm stays
+             * the same, minus the extra round. 0 = notify on every commit as before. */
+            static int s_quiet = -1;
+            if (__builtin_expect(s_quiet < 0, 0)) { const char* e = getenv("PS3_SPU_PUTLLC_QUIET"); s_quiet = !(e && *e == '0'); }
+            const int unchanged = s_quiet && gm_equal(mem, ls, MFC_ATOMIC_LINE);
+            if (!unchanged)
             spu_line_copy(ea, mem, ls);                 /* commit local store ((critic2) top-down for RSX memory) */
             /* A committing PUTLLC is a line write like any other, so every
              * PEER reservation on it is lost and its SPU takes SPU_EVENT_LR.
@@ -1358,7 +1434,7 @@ static int spu_mfc_atomic_body(spu_context* ctx, uint32_t cmd)
                                         " line=%08X %08X %08X %08X %08X %08X %08X %08X\n",
                                 n, ctx->image_id, (void*)ctx, ea,
                                 w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]); } } }
-            spu_coh_notify_write(ea);
+            if (!unchanged) spu_coh_notify_write(ea);
             ctx->atomic_stat = 0;                      /* PUTLLC_SUCCESS */
         } else {
             ctx->atomic_stat = 1;                      /* PUTLLC_FAILURE -> retry */
@@ -2010,10 +2086,44 @@ static int spu_ch_spin(spu_context* ctx, uint32_t channel)
     return 0;
 }
 
+/* (Dead Souls) DS_WAKESTAT=1: every 5 s per SPU thread, the event waits (RdEventStat) it made, and
+ * how many began less than 20 us after the previous one ended -- a "fruitless" wake: woken, nothing to
+ * do, back to waiting (the SPURS kernels re-select on every write to their shared control line). */
+static SPU_THREAD_LOCAL uint64_t t_ws_last_end, t_ws_t0;
+static SPU_THREAD_LOCAL unsigned t_ws_waits, t_ws_quick, t_ws_ready;
+static void ds_wakestat(spu_context* ctx, uint32_t channel, int ready_now)
+{
+    static int on = -1; if (on < 0) on = getenv("DS_WAKESTAT") ? 1 : 0;
+    if (!on || channel != SPU_RdEventStat) return;
+    LARGE_INTEGER q; QueryPerformanceCounter(&q);
+    static LARGE_INTEGER f; if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    const uint64_t now = (uint64_t)q.QuadPart * 1000000ull / (uint64_t)f.QuadPart;
+    if (!t_ws_t0) t_ws_t0 = now;
+    t_ws_waits++;
+    if (ready_now) t_ws_ready++;
+    if (t_ws_last_end && now - t_ws_last_end < 20) t_ws_quick++;
+    if (now - t_ws_t0 >= 5000000ull) {
+        fprintf(stderr, "[ds-wake] spu=%X img=%d: %u event waits/s, %u%% within 20 us of the last, %u%% already ready\n",
+                ctx->spu_id, ctx->image_id, t_ws_waits / 5, t_ws_waits ? t_ws_quick * 100 / t_ws_waits : 0,
+                t_ws_waits ? t_ws_ready * 100 / t_ws_waits : 0);
+        t_ws_t0 = now; t_ws_waits = t_ws_quick = t_ws_ready = 0;
+    }
+}
+static void ds_wakestat_end(uint32_t channel)
+{
+    if (channel != SPU_RdEventStat || !t_ws_t0) return;
+    LARGE_INTEGER q; QueryPerformanceCounter(&q);
+    static LARGE_INTEGER f; if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    t_ws_last_end = (uint64_t)q.QuadPart * 1000000ull / (uint64_t)f.QuadPart;
+}
+
 /* Block the calling SPU host thread until `channel` is readable. */
 static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
 {
-    if (!yz_ch_block() || spu_ch_ready(ctx, channel)) return;
+    if (!yz_ch_block()) return;
+    { const int r = spu_ch_ready(ctx, channel);
+      ds_wakestat(ctx, channel, r);
+      if (r) { ds_wakestat_end(channel); return; } }
     const uint64_t ft_t0 = PS3_FT_ON() ? ps3_ft_now() : 0;
 
     /* The first 50 blocks, then every 512th only with PS3_VERBOSE=1: at ~45 lines/s the
@@ -2080,6 +2190,7 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
         }
     }
     if (ctx->coh_parked) __atomic_store_n(&ctx->coh_parked, 0, __ATOMIC_RELEASE);
+    ds_wakestat_end(channel);
     yz_lockstep_block_end(ctx);            /* rejoin the rotation, reacquire the token */
     if (sp_t0.QuadPart) {
         LARGE_INTEGER sp_t1; QueryPerformanceCounter(&sp_t1);
@@ -2622,9 +2733,20 @@ int spu_native_register(int image_id, uint32_t addr, int (*fn)(spu_context*))
     s_native_n++;
     return 0;
 }
+/* (Dead Souls) the image whose resident code slot holds addr is image_id: a SPURS task runs in the kernel's
+ * context, so neither image_id nor resident_ovl names it -- its code slot does */
+static inline int spu_native_code_slot_is(const spu_context* ctx, int image_id, uint32_t addr)
+{
+    for (unsigned k = 0; k < SPU_RESIDENT_CODE_SLOTS; k++)
+        if (ctx->resident_code[k].image_id == image_id && addr >= ctx->resident_code[k].lsa &&
+            addr < ctx->resident_code[k].lsa + ctx->resident_code[k].size)
+            return 1;
+    return 0;
+}
 int spu_native_entry(spu_context* ctx, uint32_t addr)
 {
     if (__builtin_expect(s_native_on < 0, 0)) {
+        { extern void cri_native_init(void); cri_native_init(); }   /* (Dead Souls) cri_video_native.c */
         const char* e = getenv("PS3_SPU_NATIVE");
         s_native_on = !(e && e[0] == '0');
         fprintf(stderr, "[spu-native] %d native rewrite(s) registered, %s\n", s_native_n,
@@ -2633,7 +2755,9 @@ int spu_native_entry(spu_context* ctx, uint32_t addr)
     if (!s_native_on) return 0;
     for (int i = 0; i < s_native_n; i++)
         if (s_native[i].addr == addr &&
-            (s_native[i].image_id == ctx->resident_ovl || s_native[i].image_id == ctx->image_id)) {
+            (s_native[i].image_id == ctx->resident_ovl || s_native[i].image_id == ctx->image_id ||
+             (ctx->resident_task > 0 && s_native[i].image_id == ctx->resident_task) ||   /* (Dead Souls) a SPURS task's image */
+             spu_native_code_slot_is(ctx, s_native[i].image_id, addr))) {
             const int r = s_native[i].fn(ctx);
             if (r) g_spu_native_ran++;
             return r;
@@ -2724,6 +2848,11 @@ int spu_resident_slot_stale(spu_context* ctx, unsigned slot, uint32_t pc)
     if (at < lsa || at + 4 > lsa + ctx->resident_code[slot].size) return 0;
     const uint8_t* orig = vm_base + ctx->resident_code[slot].source_ea + (at - lsa);
     if (!memcmp(ctx->ls + at, orig, 4)) return 0;
+    /* (Dead Souls) another relocatable module streamed to the same address by a path the
+     * GET hook does not see as one transfer from its source (a DMA list, a copy elsewhere
+     * first): find it by its bytes and let the slot answer for it instead. */
+    { extern int spu_ovl_reidentify_reloc(spu_context* ctx, unsigned slot, uint32_t at);
+      if (spu_ovl_reidentify_reloc(ctx, slot, at)) return 0; }
     { static _Atomic int n = 0;
       if (n < 16) { n++;
           fprintf(stderr, "[spu-ovl] img=%d resident code slot %u (image %d LS 0x%05X+0x%X) is stale at pc 0x%05X: "
@@ -2846,12 +2975,59 @@ void spu_kz_interp_diag(spu_context* ctx, uint32_t pc)
     }
 }
 
+static int spu_slot_dead(const spu_context* ctx, unsigned slot);   /* (Dead Souls) defined below */
+static void spu_slots_evict_overlap(spu_context* ctx, unsigned keep, uint32_t lsa, uint32_t span);   /* (Dead Souls) defined below */
+static int spu_ovl_is_reloc_source(uint32_t ea);   /* (Dead Souls) defined below */
+/* (Dead Souls) per SPU thread: the last 48 resident-slot events, printed with an unlifted branch
+ * or a branch to LS 0 (DS_SLOT_TRACE=0 off). kind: R resident by GET, E evicted by GET,
+ * O evicted as overlapped, S found by scan, I re-identified, X head changed (stale). */
+typedef struct { char kind; uint16_t img; uint32_t lsa, ea, size; } ds_slot_ev;
+static SPU_TLS ds_slot_ev t_dsev[48]; static SPU_TLS unsigned t_dsev_n;
+static inline void ds_slot_note(char kind, int img, uint32_t lsa, uint32_t ea, uint32_t size)
+{
+    ds_slot_ev* e = &t_dsev[t_dsev_n++ % 48u];
+    e->kind = kind; e->img = (uint16_t)img; e->lsa = lsa; e->ea = ea; e->size = size;
+}
+void ds_slot_dump(const char* why)
+{
+    static int on = -1; if (on < 0) { const char* e = getenv("DS_SLOT_TRACE"); on = !(e && e[0] == '0'); }
+    if (!on) return;
+    char b[4096]; int q = snprintf(b, sizeof b, "[ds-slots] %s: last slot events of this SPU (oldest first):", why);
+    const unsigned n = t_dsev_n < 48u ? t_dsev_n : 48u;
+    for (unsigned i = 0; i < n && q < (int)sizeof b - 80; i++) {
+        const ds_slot_ev* e = &t_dsev[(t_dsev_n - n + i) % 48u];
+        q += snprintf(b + q, sizeof b - q, "\n      %c img %u LS 0x%05X ea 0x%08X size 0x%X", e->kind, e->img, e->lsa, e->ea, e->size);
+    }
+    fprintf(stderr, "%s\n", b);
+}
+
+static spu_fn spu_region_content_lookup_scan(const spu_context* ctx, uint32_t lsa);
+/* (Dead Souls) A miss remembered per SPU thread until its next GET: local store changes only by a
+ * GET (see below), so the same address misses again. Dead Souls' SPURS task (image 5) returns
+ * through indirect branches the lookups cannot resolve and the slow path then handles; each asked
+ * here first and the scan of every registered module was ~20% of every SPU thread in a fight.
+ * PS3_SPU_CONTENT_NEG=0: no cache. */
 static spu_fn spu_region_content_lookup(const spu_context* ctx, uint32_t lsa)
 {
-    static int on = -1;
+    static int on = -1, neg = -1;
     if (on < 0) { const char* e = getenv("PS3_SPU_CONTENT_LOOKUP"); on = !(e && e[0] == '0'); }
+    if (neg < 0) { const char* e = getenv("PS3_SPU_CONTENT_NEG"); neg = !(e && e[0] == '0'); }
     if (!on || !ctx) return NULL;
     lsa &= SPU_LS_MASK & ~3u;
+    if (!neg) return spu_region_content_lookup_scan(ctx, lsa);
+    extern SPU_TLS uint32_t t_spu_ovl_get_gen;
+    typedef struct { const spu_context* ctx; uint32_t lsa, gen; } neg_ent;
+    static SPU_TLS neg_ent t_neg[256];
+    neg_ent* e = &t_neg[(lsa >> 2) & 255u];
+    const uint32_t g = t_spu_ovl_get_gen;
+    if (e->ctx == ctx && e->lsa == lsa && e->gen == g) return NULL;
+    spu_fn f = spu_region_content_lookup_scan(ctx, lsa);
+    if (!f) { e->ctx = ctx; e->lsa = lsa; e->gen = t_spu_ovl_get_gen; }
+    return f;
+}
+
+static spu_fn spu_region_content_lookup_scan(const spu_context* ctx, uint32_t lsa)
+{
     const int n = s_ovl_src_count;
     for (int i = 0; i < n; i++) {
         const spu_ovl_src* o = &s_ovl_src[i];
@@ -2871,6 +3047,62 @@ static spu_fn spu_region_content_lookup(const spu_context* ctx, uint32_t lsa)
                 fprintf(stderr, "[spu-ovl] img=%d LS 0x%05X: content matches image %d -> its lift\n",
                         ctx->image_id, lsa, o->image_id); }
             return f;
+        }
+    }
+    /* (Dead Souls) a relocatable module no slot claims (streamed by a path the GET hook does
+     * not see as one transfer from its source): where it starts is unknown, so look for its
+     * first 64 bytes at every 16-byte-aligned address below `lsa` within its span, check the
+     * word at `lsa`, and make it resident there as the GET path would have. */
+    /* Once per thread between GETs: the interpreter asks at every instruction, and local store
+     * only changes by a GET (or the program's own stores, which make no module appear). */
+    { extern SPU_TLS uint32_t t_spu_ovl_get_gen;
+      /* per 1 KB of local store: a miss elsewhere must not hide the address branched to next.
+       * Counted per SPU thread: only this SPU's own GETs change its local store (a global count
+       * moved millions of times a second and re-ran the scan at nearly every interpreted step). */
+      static SPU_TLS const spu_context* t_ctx; static SPU_TLS uint32_t t_gen[256];
+      const uint32_t g = t_spu_ovl_get_gen + 1u;   /* never 0 */
+      if (t_ctx != ctx) { t_ctx = ctx; memset(t_gen, 0, sizeof t_gen); }
+      uint32_t* tg = &t_gen[(lsa >> 10) & 255u];
+      if (*tg == g) return NULL;
+      *tg = g; }
+    for (int i = 0; i < n; i++) {
+        const spu_ovl_src* o = &s_ovl_src[i];
+        if (!o->reloc || o->span < 64) continue;
+        const uint8_t* src = vm_base + o->src_ea;
+        uint32_t first; memcpy(&first, src, 4);
+        uint32_t lo = lsa >= o->span ? ((lsa - o->span + 16u) & ~15u) : 0u;
+        for (uint32_t b = lsa & ~15u; ; b -= 16u) {
+            /* the module's first 16 bytes (its own entry instructions; the kernel writes into the
+             * header after them) and the 16 bytes around `lsa` */
+            if (b + o->span <= SPU_LS_SIZE && !memcmp(ctx->ls + b, &first, 4) &&
+                !memcmp(ctx->ls + b, src, 16) &&
+                !memcmp(ctx->ls + (lsa & ~15u), src + ((lsa & ~15u) - b), 16)) {
+                spu_context* c = (spu_context*)ctx;
+                int use = -1;
+                for (unsigned slot = 0; slot < SPU_RESIDENT_CODE_SLOTS && use < 0; ++slot)   /* one slot per address */
+                    if (c->resident_code[slot].image_id && c->resident_code[slot].lsa == b) use = (int)slot;
+                for (unsigned slot = 0; slot < SPU_RESIDENT_CODE_SLOTS && use < 0; ++slot)
+                    if (!c->resident_code[slot].image_id) { use = (int)slot; break; }
+                if (use < 0) for (unsigned slot = 0; slot < SPU_RESIDENT_CODE_SLOTS; ++slot)
+                    if (spu_slot_dead(c, slot)) { use = (int)slot; break; }
+                if (use < 0) return NULL;
+                c->resident_code[use].lsa = b;
+                c->resident_code[use].size = o->span;
+                c->resident_code[use].source_ea = o->src_ea;
+                c->resident_code[use].image_id = o->image_id;
+                c->resident_code[use].reloc = 1;
+                c->ib_gen++;
+                ds_slot_note('S', o->image_id, b, lsa, 0);
+                spu_slots_evict_overlap(c, (unsigned)use, b, o->span);
+                { static _Atomic int logged = 0;
+                  if (logged < 16) { logged++;
+                      fprintf(stderr, "[spu-ovl] img=%d LS 0x%05X: relocatable image %d found at LS 0x%05X by its bytes (slot %d) ctx=%p\n",
+                              ctx->image_id, lsa, o->image_id, b, use, (void*)ctx); } }
+                spu_fn f = spu_lookup(lsa - b, o->image_id);
+                if (f) c->code_base = b;
+                return f;
+            }
+            if (b <= lo || b < 16u) break;
         }
     }
     return NULL;
@@ -3081,15 +3313,18 @@ void spu_overlay_register_sig(const uint8_t sig[16], int image_id)
  * file. One file per source EA: ovl_<ea>.bin. */
 static void spu_ovl_dump(spu_context* ctx, uint32_t ea, uint32_t lsa, const uint8_t* ls, uint32_t size)
 {
-    static _Atomic int s_on = -1; static char s_dir[400]; static uint32_t s_lsa = 0x5000;
+    /* (Dead Souls) several LS addresses: SPU_DUMP_OVL=<dir>,<lsa>[,<lsa>...] (up to 8) */
+    static _Atomic int s_on = -1; static char s_dir[400]; static uint32_t s_lsas[8] = { 0x5000 }; static int s_nl = 1;
     if (s_on < 0) { const char* e = getenv("SPU_DUMP_OVL"); s_on = e && *e;
         if (s_on) { snprintf(s_dir, sizeof s_dir, "%s", e);
-                    char* c = strchr(s_dir, ','); if (c) { *c = 0; s_lsa = (uint32_t)strtoul(c + 1, 0, 0); } } }
+                    char* c = strchr(s_dir, ','); if (c) { *c = 0; s_nl = 0; char* q = c + 1;
+                        while (*q && s_nl < 8) { s_lsas[s_nl++] = (uint32_t)strtoul(q, &q, 0); if (*q == ',') q++; else break; } } } }
     if (!s_on) return;
+    int lsa_hit = 0; for (int i = 0; i < s_nl; i++) if (lsa == s_lsas[i]) lsa_hit = 1;
     static uint32_t s_seen[256]; static unsigned s_n;
     static SPU_TLS uint32_t t_src, t_next_ea, t_next_lsa;
     FILE* f = NULL; char path[512];
-    if (lsa == s_lsa && size >= 256) {
+    if (lsa_hit && size >= 256) {
         for (unsigned i = 0; i < s_n; i++) if (s_seen[i] == ea) { t_src = 0; return; }
         if (s_n < 256) s_seen[s_n++] = ea;
         t_src = ea;
@@ -3243,8 +3478,327 @@ static __attribute__((noinline, cold)) int spu_ovl_fast_init(void)
     return on;
 }
 
+SPU_TLS uint32_t t_spu_ovl_get_gen;   /* (Dead Souls) +1 per GET of this SPU thread: the reloc scan */
+/* (Dead Souls) the probe build's kill list (spu_lifter SPU_LIFT_PROBE=1): DS_SPU_KILL=<image prefix>:<addr
+ * hex>[,...] -- each listed lifted function returns at once. An experiment tool: what a function is
+ * for, what it costs, whether the game survives without it. The first skip of each is logged. */
+/* (Dead Souls) DS_SPU_DIFF=<image prefix>:<addr hex> (probe build): the differential tester. Every
+ * DS_SPU_DIFF_EVERY'th call (default 1000) of that function, the SPU context is copied twice (registers,
+ * local store) and the function is run to its return on each copy -- once as lifted, once as the
+ * VARIANT lifted under the prefix "v_<image prefix>" (another lift of the same image linked into the
+ * probe module: --merge-chunks, a hand rewrite...) -- and the two copies' local store and registers are
+ * compared byte for byte; then the real call goes on untouched. Only for functions that do no DMA and
+ * no channel I/O (they run three times). Reports every 5 s: calls compared, equal, different (with
+ * the first difference). */
+static unsigned long s_diff_ls, s_diff_regs;
+static void ds_spu_diff(const char* image, unsigned addr, spu_context* ctx)
+{
+    static int state = 0; static void (*fa)(spu_context*), (*fb)(spu_context*); static unsigned every = 1000;
+    static char want_img[64]; static unsigned want_at;
+    static SPU_THREAD_LOCAL int t_in;
+    if (state == 0) {
+        int z = 0;
+        if (__atomic_compare_exchange_n(&state, &z, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            const char* e = getenv("DS_SPU_DIFF"); char buf[128]; snprintf(buf, sizeof buf, "%s", e ? e : "");
+            char* c = strrchr(buf, ':');
+            if (c) { *c = 0; snprintf(want_img, sizeof want_img, "%s", buf); want_at = (unsigned)strtoul(c + 1, NULL, 16); }
+            const char* ev = getenv("DS_SPU_DIFF_EVERY"); if (ev) every = (unsigned)atoi(ev); if (!every) every = 1;
+            /* by address: the original under its own image (DS_SPU_DIFF_IMG, default the calling
+             * context's), the variant under image 250 (its lift registers itself there) */
+            const char* ie = getenv("DS_SPU_DIFF_IMG");
+            const int img_a = ie ? atoi(ie) : ctx->image_id;
+            fa = (void (*)(spu_context*))spu_lookup(want_at, img_a);
+            fb = (void (*)(spu_context*))spu_lookup(want_at, 250);
+            fprintf(stderr, "[spu-diff] %s 0x%X every %u: original %s, variant %s\n", want_img, want_at, every,
+                    fa ? "found" : "MISSING", fb ? "found" : "MISSING");
+            __atomic_store_n(&state, (fa && fb) ? 2 : 3, __ATOMIC_RELEASE);
+        } else while (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 1) { }
+    }
+    if (state != 2 || t_in || addr != want_at || strcmp(image, want_img)) return;
+    static unsigned long calls, cmp, same, diff; static unsigned long long t0;
+    if ((__atomic_add_fetch(&calls, 1ul, __ATOMIC_RELAXED) % every) != 0) return;
+    t_in = 1;
+    spu_context* c[2];
+    for (int k = 0; k < 2; k++) {
+        c[k] = (spu_context*)aligned_alloc(64, (sizeof(spu_context) + 63) & ~(size_t)63);
+        memcpy(c[k], ctx, sizeof(spu_context));
+        c[k]->ls = c[k]->ls_store;
+        if (k) c[k]->image_id = 250;   /* the variant's own chunks when the drain dispatches */
+        const uint32_t lr = c[k]->gpr[0]._u32[0] & SPU_LS_MASK;
+        c[k]->host_depth++;
+        (k ? fb : fa)(c[k]);
+        spu_drain_call(c[k], lr);
+        c[k]->host_depth--;
+    }
+    __atomic_add_fetch(&cmp, 1ul, __ATOMIC_RELAXED);
+    /* the control: how much the function changed (local-store lines, registers) from its input -- an
+     * "equal" is only worth something when the function did something */
+    { static unsigned long ls_lines, regs; unsigned long a = 0, r = 0;
+      for (uint32_t o = 0; o < SPU_LS_SIZE; o += 16) a += memcmp(c[0]->ls_store + o, ctx->ls + o, 16) != 0;
+      for (int q = 0; q < 128; q++) r += memcmp(&c[0]->gpr[q], &ctx->gpr[q], 16) != 0;
+      __atomic_add_fetch(&ls_lines, a, __ATOMIC_RELAXED); __atomic_add_fetch(&regs, r, __ATOMIC_RELAXED);
+      s_diff_ls = ls_lines; s_diff_regs = regs; }
+    int bad = -1; uint32_t at = 0;
+    for (uint32_t o = 0; o < SPU_LS_SIZE; o += 16)
+        if (memcmp(c[0]->ls_store + o, c[1]->ls_store + o, 16)) { bad = 0; at = o; break; }
+    if (bad < 0) for (int r = 0; r < 128; r++) if (memcmp(&c[0]->gpr[r], &c[1]->gpr[r], 16)) { bad = 1; at = (uint32_t)r; break; }
+    if (bad < 0 && c[0]->pc != c[1]->pc) { bad = 2; at = c[0]->pc; }
+    if (bad < 0) __atomic_add_fetch(&same, 1ul, __ATOMIC_RELAXED);
+    else {
+        if (__atomic_add_fetch(&diff, 1ul, __ATOMIC_RELAXED) <= 8)
+            fprintf(stderr, "[spu-diff] DIFFERENT %s: %s 0x%X (lr 0x%05X)\n",
+                    bad == 0 ? "local store at" : bad == 1 ? "register" : "pc", bad == 0 ? "LS" : bad == 1 ? "r" : "",
+                    at, ctx->gpr[0]._u32[0] & SPU_LS_MASK);
+    }
+    free(c[0]); free(c[1]);
+    t_in = 0;
+    const unsigned long long now = spu_host_ns();
+    if (!t0) t0 = now;
+    else if (now - t0 >= 5000000000ull) {
+        fprintf(stderr, "[spu-diff] %s 0x%X: %lu compared, %lu equal, %lu different (per call the function changed "
+                "%.1f LS lines of 16 B and %.1f registers)\n", want_img, want_at, cmp, same, diff,
+                cmp ? (double)s_diff_ls / cmp : 0.0, cmp ? (double)s_diff_regs / cmp : 0.0);
+        t0 = now;
+    }
+}
+
+int spu_probe_kill(const char* image, unsigned addr, spu_context* ctx)
+{
+    /* PS3_JOBREC_FN: a recorded function call runs (wrapped) from here */
+    { extern volatile int g_spu_jobrec_fn_armed;
+      if (__builtin_expect(g_spu_jobrec_mode != 0 || g_spu_jobrec_fn_armed, 0)) {
+        extern int spu_jobrec_fn_call(spu_context*, int, uint32_t);
+        /* the image from the lifted prefix: spu_NNNN_at_... is image NNNN + 1 */
+        const int img = (image[0] == 's' && image[3] == '_') ? atoi(image + 4) + 1 : 0;
+        if (img > 0 && spu_jobrec_fn_call(ctx, img, addr)) return 1;
+    } }
+    { static int dd = -1; if (dd < 0) { const char* d = getenv("DS_SPU_DIFF"); dd = d && *d; }
+      if (dd) ds_spu_diff(image, addr, ctx); }
+    const unsigned lr = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+    enum { KMAX = 32 };
+    static char img[KMAX][48]; static unsigned at[KMAX]; static _Atomic int logged[KMAX];
+    static int n; static int state;   /* 0 = not read, 1 = reading, 2 = ready (__atomic builtins) */
+    if (__builtin_expect(state != 2, 0)) {
+        int z = 0;
+        if (__atomic_compare_exchange_n(&state, &z, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            int k = 0; const char* e = getenv("DS_SPU_KILL");
+            char buf[1024]; snprintf(buf, sizeof buf, "%s", e ? e : "");
+            char* sv = NULL;
+            for (char* t = strtok_r(buf, ",", &sv); t && k < KMAX; t = strtok_r(NULL, ",", &sv)) {
+                char* c = strrchr(t, ':'); if (!c) continue; *c = 0;
+                snprintf(img[k], sizeof img[k], "%s", t); at[k] = (unsigned)strtoul(c + 1, NULL, 16); k++;
+            }
+            n = k;
+            fprintf(stderr, "[spu-kill] %d function(s) listed\n", n);
+            __atomic_store_n(&state, 2, __ATOMIC_RELEASE);
+        } else while (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != 2) { }
+    }
+    /* DS_SPU_EDGES=1: the dynamic call graph -- (image, caller lr, callee) with counts, every 5 s */
+    { static int eg = -1; if (eg < 0) { const char* g = getenv("DS_SPU_EDGES"); eg = g && *g == '1'; }
+      if (eg) {
+          enum { EMAX = 4096 };
+          static struct { const char* img; unsigned lr, fn; unsigned long n; } ed[EMAX];
+          static _Atomic int ne; static unsigned long long t0;
+          const unsigned h = (addr * 2654435761u ^ lr * 40503u) & (EMAX - 1);
+          for (unsigned i = h, k = 0; k < 64; i = (i + 1) & (EMAX - 1), k++) {
+              if (ed[i].img == image && ed[i].lr == lr && ed[i].fn == addr) { __atomic_fetch_add(&ed[i].n, 1ul, __ATOMIC_RELAXED); break; }
+              if (!ed[i].img) {
+                  const char* z = NULL;
+                  if (__atomic_compare_exchange_n(&ed[i].img, &z, image, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                      ed[i].lr = lr; ed[i].fn = addr; ed[i].n = 1; ne++; break;
+                  }
+                  if (ed[i].img == image && ed[i].lr == lr && ed[i].fn == addr) { __atomic_fetch_add(&ed[i].n, 1ul, __ATOMIC_RELAXED); break; }
+              }
+          }
+          const unsigned long long now = spu_host_ns();
+          unsigned long long t = t0;
+          if (!t) { __atomic_compare_exchange_n(&t0, &t, now, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE); }
+          else if (now - t >= 5000000000ull && __atomic_compare_exchange_n(&t0, &t, now, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+              FILE* f = fopen("logs/spu_edges.txt", "w");
+              if (f) { for (int i = 0; i < EMAX; i++) if (ed[i].img)
+                           fprintf(f, "%s 0x%05X -> 0x%05X %lu\n", ed[i].img, ed[i].lr, ed[i].fn, (unsigned long)ed[i].n);
+                       fclose(f); }
+          }
+      } }
+    for (int i = 0; i < n; i++)
+        if (at[i] == addr && !strcmp(img[i], image)) {
+            if (!logged[i]) { logged[i] = 1; fprintf(stderr, "[spu-kill] skipping %s 0x%X (called from 0x%05X)\n", image, addr, lr); }
+            return 1;
+        }
+    return 0;
+}
+
+/* (Dead Souls) DS_MLAA_TRACE=<image id> (6 = edgepost-mlaa-task): every distinct GET the code of that
+ * image makes -- small ones (<= 1 KB: parameter blocks) with their first 64 bytes, large ones (image
+ * tiles) once per (pc, size) -- to find what the PPU hands the task. */
+static void ds_task_get_trace(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint32_t size)
+{
+    static int img = -2; if (img == -2) { const char* e = getenv("DS_MLAA_TRACE"); img = e ? atoi(e) : -1; }
+    if (img < 0) return;
+    const uint32_t pc = ctx->pc & SPU_LS_MASK;
+    int mine = ctx->resident_task == img;
+    for (unsigned sl = 0; !mine && sl < SPU_RESIDENT_CODE_SLOTS; sl++)
+        if (ctx->resident_code[sl].image_id == img && pc >= ctx->resident_code[sl].lsa &&
+            pc < ctx->resident_code[sl].lsa + ctx->resident_code[sl].size) mine = 1;
+    if (!mine) return;
+    /* at most 16 lines per GET site: the tile loop must not crowd the others out */
+    { static uint32_t sp[64]; static unsigned sc[64]; static _Atomic int nsp;
+      int f = -1; for (int i = 0; i < nsp && i < 64; i++) if (sp[i] == pc) { f = i; break; }
+      if (f < 0 && nsp < 64) { f = nsp; sp[nsp++] = pc; }
+      if (f >= 0 && ++sc[f] > 16) return; }
+    static uint64_t seen[1024]; static _Atomic int ns;
+    const uint64_t key = size <= 0x400 ? ((uint64_t)pc << 32 | ea) : ((uint64_t)pc << 32 | 0x80000000u | size);
+    const int n = ns;
+    for (int i = 0; i < n && i < 1024; i++) if (seen[i] == key) return;
+    if (n >= 1024) return;
+    seen[ns++] = key;
+    char b[512]; int q = snprintf(b, sizeof b, "[mlaa-get] pc=0x%05X lr=0x%05X ea=0x%08X lsa=0x%05X size=0x%X",
+                                  pc, ctx->gpr[0]._u32[0] & SPU_LS_MASK, ea, (uint32_t)(ls - ctx->ls), size);
+    if (size <= 0x400)
+        for (uint32_t k = 0; k < size && k < 64 && q < (int)sizeof b - 12; k += 4)
+            q += snprintf(b + q, sizeof b - q, "%s%02X%02X%02X%02X", k ? " " : " : ", ls[k], ls[k+1], ls[k+2], ls[k+3]);
+    fprintf(stderr, "%s\n", b);
+    /* the structures a small block points at (words that look like guest pointers), once each */
+    if (size <= 0x400) {
+        static uint32_t dumped[64]; static _Atomic int nd;
+        for (uint32_t k = 0; k + 4 <= size && k < 64; k += 4) {
+            const uint32_t w = ((uint32_t)ls[k] << 24) | ((uint32_t)ls[k+1] << 16) | ((uint32_t)ls[k+2] << 8) | ls[k+3];
+            if (w < 0x10000u || w >= 0xF0000000u || (w & 15u) || w == ea) continue;
+            int d = 0; for (int i = 0; i < nd && i < 64; i++) if (dumped[i] == w) { d = 1; break; }
+            if (d || nd >= 64) continue;
+            dumped[nd++] = w;
+            if (!mfc_ea_range_committed(w, 128)) continue;
+            const uint8_t* m = vm_base + w; char c[600]; int r = snprintf(c, sizeof c, "[mlaa-ptr] *0x%08X:", w);
+            for (int j = 0; j < 128 && r < (int)sizeof c - 12; j += 4) r += snprintf(c + r, sizeof c - r, " %02X%02X%02X%02X", m[j], m[j+1], m[j+2], m[j+3]);
+            fprintf(stderr, "%s\n", c);
+        }
+    }
+}
+
+/* (Dead Souls) DS_TASK_POKE=<image>:<pc hex>:<size hex>:<off>=<byte>[,<off>=<byte>...] -- an experiment
+ * tool: after a GET of that size made at that pc by that image's code, overwrite bytes of what landed
+ * in local store (to find which parameter does what, by its effect). */
+static void ds_task_poke(spu_context* ctx, const uint8_t* ls, uint32_t size)
+{
+    static int parsed = 0; static int img = -1; static uint32_t pc0, sz0; static int np; static uint32_t off[16]; static uint8_t val[16];
+    if (!parsed) { parsed = 1; const char* e = getenv("DS_TASK_POKE");
+        if (e) { char buf[256]; snprintf(buf, sizeof buf, "%s", e); char* p = buf;
+            img = (int)strtol(p, &p, 10); if (*p == ':') p++; pc0 = (uint32_t)strtoul(p, &p, 16); if (*p == ':') p++;
+            sz0 = (uint32_t)strtoul(p, &p, 16); if (*p == ':') p++;
+            while (*p && np < 16) { off[np] = (uint32_t)strtoul(p, &p, 0); if (*p == '=') p++;
+                val[np++] = (uint8_t)strtoul(p, &p, 0); if (*p == ',') p++; }
+            fprintf(stderr, "[task-poke] image %d pc 0x%X size 0x%X: %d byte(s)\n", img, pc0, sz0, np); } }
+    if (img < 0 || size != sz0 || (ctx->pc & SPU_LS_MASK) != pc0) return;
+    for (int i = 0; i < np; i++) if (off[i] < size) ((uint8_t*)ls)[off[i]] = val[i];
+}
+
+/* (Dead Souls) DS_TASK_PUTSTAT=<image>: every 5 s, how many bytes that image's code wrote back to main
+ * memory, and how many of them differ from what was there (an image filter that changes nothing --
+ * MLAA with no edges -- writes its tiles back unchanged). Called by the DMA PUT before the copy. */
+/* (Dead Souls) DS_FIFO_WRITERS=1: who wrote each 64-byte granule of the GCM command ring (IO
+ * 0..8 MB = EA 0x40500000..0x40D00000) by SPU DMA, and when; on a corrupt command the FIFO walker asks
+ * (ds_fifo_writer_report, cellGcmSys.c) -- an SPU write there, or none (then the PPU wrote it). */
+typedef struct { uint64_t t_us; uint32_t pc, seq; uint16_t img, spu; } ds_fw_rec;
+static ds_fw_rec* s_fw; static uint32_t s_fw_seq;
+static void ds_fifo_writer_note(spu_context* ctx, uint32_t ea, uint32_t size)
+{
+    if (ea < 0x40500000u || ea >= 0x40D00000u) return;
+    if (!s_fw) { ds_fw_rec* z = (ds_fw_rec*)calloc(1u << 17, sizeof(ds_fw_rec)); ds_fw_rec* e0 = NULL;
+                 if (!__atomic_compare_exchange_n(&s_fw, &e0, z, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) free(z); }
+    const uint64_t t = spu_host_ns() / 1000u;
+    const uint32_t q = __atomic_add_fetch(&s_fw_seq, 1u, __ATOMIC_RELAXED);
+    for (uint32_t a = ea & ~63u; a < ea + size && a < 0x40D00000u; a += 64) {
+        ds_fw_rec* r = &s_fw[(a - 0x40500000u) >> 6];
+        r->t_us = t; r->pc = ctx->pc & SPU_LS_MASK; r->seq = q; r->img = (uint16_t)ctx->image_id; r->spu = (uint16_t)ctx->spu_id;
+    }
+}
+void ds_fifo_writer_report(uint32_t io)
+{
+    if (!s_fw) { fprintf(stderr, "[fifo-writer] no SPU write recorded in the ring (DS_FIFO_WRITERS=1?)\n"); return; }
+    const uint64_t now = spu_host_ns() / 1000u;
+    for (int k = -4; k <= 2; k++) {
+        const uint32_t g = ((io & ~63u) + (uint32_t)(k * 64));
+        if (g >= 0x800000u) continue;
+        const ds_fw_rec* r = &s_fw[g >> 6];
+        if (!r->t_us) fprintf(stderr, "[fifo-writer] io %06X: never written by an SPU (PPU)\n", g);
+        else fprintf(stderr, "[fifo-writer] io %06X: SPU %u image %u pc 0x%05X, %llu us ago (put #%u)\n", g, r->spu, r->img,
+                     r->pc, (unsigned long long)(now - r->t_us), r->seq);
+    }
+}
+
+void ds_task_put_note(spu_context* ctx, const uint8_t* dst, const uint8_t* src, uint32_t size)
+{
+    { static int fw = -1; if (fw < 0) fw = getenv("DS_FIFO_WRITERS") ? 1 : 0;
+      if (fw) { extern uint8_t* vm_base; ds_fifo_writer_note(ctx, (uint32_t)(dst - vm_base), size); } }
+    static int img = -2; if (img == -2) { const char* e = getenv("DS_TASK_PUTSTAT"); img = e ? (strcmp(e, "all") ? atoi(e) : 999) : -1; }
+    if (img < 0) return;
+    /* DS_TASK_PUTSTAT=all: every image, written / changed KB per (image, 1 MB of EA), every 10 s */
+    if (img == 999) {
+        enum { NB = 256 };
+        static struct { uint32_t key; _Atomic unsigned long long w, c; } tb[NB]; static unsigned long long t0;
+        extern uint8_t* vm_base; const uint32_t ea = (uint32_t)(dst - vm_base);
+        /* the image whose code is running (a SPURS task / job lives in a resident code slot) */
+        int rid = ctx->image_id; const uint32_t rpc = ctx->pc & SPU_LS_MASK;
+        for (unsigned sl = 0; sl < SPU_RESIDENT_CODE_SLOTS; sl++)
+            if (ctx->resident_code[sl].image_id && rpc >= ctx->resident_code[sl].lsa &&
+                rpc < ctx->resident_code[sl].lsa + ctx->resident_code[sl].size) { rid = ctx->resident_code[sl].image_id; break; }
+        if (rid == ctx->image_id && ctx->resident_task > 0) rid = ctx->resident_task;
+        const uint32_t key = ((uint32_t)(rid & 0x7FF) << 20) | (ea >> 20) | 0x80000000u;
+        unsigned long long c = 0; for (uint32_t k = 0; k < size; k++) c += dst[k] != src[k];
+        for (uint32_t i = (key * 2654435761u) % NB, n = 0; n < NB; i = (i + 1) % NB, n++) {
+            uint32_t z = 0;
+            if (tb[i].key == key || (tb[i].key == 0 && __atomic_compare_exchange_n(&tb[i].key, &z, key, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) || tb[i].key == key) {
+                tb[i].w += size; tb[i].c += c; break; }
+        }
+        const unsigned long long now = spu_host_ns(); unsigned long long t = t0;
+        if (!t) __atomic_compare_exchange_n(&t0, &t, now, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        else if (now - t >= 10000000000ull && __atomic_compare_exchange_n(&t0, &t, now, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            for (int i = 0; i < NB; i++) if (tb[i].key && tb[i].w >= 1024 * 1024) {
+                fprintf(stderr, "[put-all] image %u EA 0x%08X-: %llu KB/s written, %llu KB/s changed\n",
+                        (tb[i].key >> 20) & 0x7FF, (tb[i].key & 0xFFFFF) << 20,
+                        (unsigned long long)tb[i].w / 10240, (unsigned long long)tb[i].c / 10240);
+                tb[i].w = tb[i].c = 0;
+            }
+        return;
+    }
+    const uint32_t pc = ctx->pc & SPU_LS_MASK;
+    int mine = ctx->resident_task == img;
+    for (unsigned sl = 0; !mine && sl < SPU_RESIDENT_CODE_SLOTS; sl++)
+        if (ctx->resident_code[sl].image_id == img && pc >= ctx->resident_code[sl].lsa &&
+            pc < ctx->resident_code[sl].lsa + ctx->resident_code[sl].size) mine = 1;
+    if (!mine) return;
+    /* DS_TASK_PUT_PAINT=1: the PUT's source bytes painted magenta first (an experiment: is this
+     * task's output what the screen shows?) -- corrupts the task's output on purpose */
+    { static int paint = -1; if (paint < 0) { const char* e = getenv("DS_TASK_PUT_PAINT"); paint = e && *e == '1'; }
+      extern uint8_t* vm_base; const uint32_t pea = (uint32_t)(dst - vm_base);
+      if (paint && pea >= 0x41C00000u && pea < 0x42000000u) for (uint32_t k = 0; k + 4 <= size; k += 4) { uint8_t* q = (uint8_t*)src + k; q[0] = 0xFF; q[1] = 0xFF; q[2] = 0x00; q[3] = 0xFF; } }
+    static _Atomic unsigned long long wrote, changed, t0;
+    unsigned long long c = 0;
+    for (uint32_t k = 0; k < size; k++) c += dst[k] != src[k];
+    wrote += size; changed += c;
+    /* where: written / changed bytes per 1 MB of guest address (the first 32 buckets seen) */
+    static struct { uint32_t mb; _Atomic unsigned long long w, c; } bk[32]; static _Atomic int nb;
+    { extern uint8_t* vm_base; const uint32_t ea = (uint32_t)(dst - vm_base), mb = ea >> 20; int k;
+      for (k = 0; k < nb; k++) if (bk[k].mb == mb) break;
+      if (k == nb && nb < 32) { bk[k].mb = mb; nb++; }
+      if (k < 32) { bk[k].w += size; bk[k].c += c; } }
+    const unsigned long long now = spu_host_ns();
+    if (!t0) t0 = now;
+    if (now - t0 >= 5000000000ull) {
+        fprintf(stderr, "[task-put] image %d: %llu KB/s written, %llu KB/s changed\n", img, wrote / 5120, changed / 5120);
+        for (int k = 0; k < nb; k++) if (bk[k].w)
+            fprintf(stderr, "[task-put]   EA 0x%08X-: %llu KB written, %llu KB changed\n", bk[k].mb << 20, (unsigned long long)bk[k].w >> 10, (unsigned long long)bk[k].c >> 10);
+        t0 = now; wrote = changed = 0;
+    }
+}
+
 void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint32_t size)
 {
+    t_spu_ovl_get_gen++;
+    { static int on = -1; if (__builtin_expect(on < 0, 0)) on = getenv("DS_TASK_POKE") ? 1 : 0;
+      if (__builtin_expect(on, 0)) ds_task_poke(ctx, ls, size); }
+    { static int on = -1; if (__builtin_expect(on < 0, 0)) on = getenv("DS_MLAA_TRACE") ? 1 : 0;
+      if (__builtin_expect(on, 0)) ds_task_get_trace(ctx, ea, ls, size); }
     int fast = __atomic_load_n(&s_ovl_fast, __ATOMIC_RELAXED);
     if (__builtin_expect(fast < 0, 0)) fast = spu_ovl_fast_init();
     if (fast) {
@@ -3353,6 +3907,19 @@ static inline int ovl_head_on(void)
 /* One overlay source tried against a GET (the body of note_get's walk): 1 = it
  * hit (the GET is handled, note_get returns), 0 = try the next source. ea and lsa
  * are the GET's; a fixed-address lift that hits re-points them before it returns. */
+
+/* (Dead Souls) code just made resident at [lsa, lsa+span) in `keep`: every other slot whose span
+ * overlaps it cannot hold its code any more (one local store) -- a job module the kernel loads
+ * again 0x400 further on left its old slot answering by a 4-byte coincidence (nops). */
+static void spu_slots_evict_overlap(spu_context* ctx, unsigned keep, uint32_t lsa, uint32_t span)
+{
+    for (unsigned k = 0; k < SPU_RESIDENT_CODE_SLOTS; ++k) {
+        if (k == keep || !ctx->resident_code[k].image_id) continue;
+        const uint32_t b = ctx->resident_code[k].lsa, e = b + ctx->resident_code[k].size;
+        if (b < lsa + span && lsa < e) { ds_slot_note('O', ctx->resident_code[k].image_id, b, 0, 0);
+                                         ctx->resident_code[k].image_id = 0; ctx->ib_gen++; }
+    }
+}
 static int ovl_try_source(spu_context* ctx, const spu_ovl_src* o, uint32_t ea, uint32_t lsa,
                           const uint8_t* ls, uint32_t size)
 {
@@ -3396,17 +3963,27 @@ static int ovl_try_source(spu_context* ctx, const spu_ovl_src* o, uint32_t ea, u
             if (busy + 1 > s_lim_slots.peak) ps3_lim_set(&s_lim_slots, busy + 1);   /* peak only: a hot path */
             for (unsigned slot = (unsigned)(use < 0 ? SPU_RESIDENT_CODE_SLOTS : use);
                  slot < SPU_RESIDENT_CODE_SLOTS; slot = SPU_RESIDENT_CODE_SLOTS) {
+                const int ds_same = ctx->resident_code[slot].image_id == o->image_id && ctx->resident_code[slot].lsa == lsa;
                 ctx->resident_code[slot].lsa = lsa;
                 ctx->resident_code[slot].size = o->span;
                 ctx->resident_code[slot].source_ea = ea;
                 ctx->resident_code[slot].image_id = o->image_id;
                 ctx->resident_code[slot].reloc = (uint32_t)o->reloc;
                 ctx->ib_gen++;
+                if (o->reloc) ds_slot_note('R', o->image_id, lsa, ea, size);
+                spu_slots_evict_overlap(ctx, slot, lsa, o->span);   /* one local store: what it overlaps is gone */
+                { static int on = -1; if (on < 0) on = getenv("DS_RELOC_LOG") ? 1 : 0;
+                  static _Atomic int k = 0;
+                  if (on && o->reloc && o->image_id >= 163 && !ds_same && k < 400) { k++;
+                    fprintf(stderr, "[reloc] ctx=%p RESIDENT slot %u image %d at LS 0x%05X (GET ea=0x%08X size=0x%X)\n",
+                            (void*)ctx, slot, o->image_id, lsa, ea, size); } }
                 { static int _n = 0; if (PS3_LOG_FIRST(_n, 4))
                     fprintf(stderr, "[spu-ovl] img=%d code span src=0x%08X -> LS 0x%05X+0x%X resident as image %d (slot %u)\n",
                             ctx->image_id, ea, lsa, o->span, o->image_id, slot); }
                 return 1;
             }
+            { static _Atomic int k = 0; if (getenv("DS_RELOC_LOG") && k < 50) { k++;
+                fprintf(stderr, "[reloc] ctx=%p NO FREE SLOT for image %d at LS 0x%05X\n", (void*)ctx, o->image_id, lsa); } }
             ps3_lim_full(&s_lim_slots, "no free resident code span for image %d (SPU img %d): it runs "
                          "on the interpreter", o->image_id, ctx->image_id);
             return 1;
@@ -3466,12 +4043,26 @@ static void spu_overlay_note_get_full(spu_context* ctx, uint32_t ea, const uint8
             uint32_t k = 0;
             while (k < hi - lo && !orig[k]) k++;
             if (k == hi - lo) continue;
+            /* (Dead Souls) a relocatable job module keeps data buffers inside its own binary
+             * (dsjf: 0x1E0 bytes at +0xD800, 0x700 ..., dsje 0x1200 ...) that it fills from main
+             * memory while it runs: only another module's load (a GET from a registered module
+             * source) replaces it here -- and its residency evicts whatever it overlaps. Code
+             * that changes any other way is caught at dispatch (spu_slot_verify.h: the module
+             * head and the 16-byte line at pc). */
+            if (ctx->resident_code[slot].reloc && !spu_ovl_is_reloc_source(ea)) continue;
             /* Rewriting the span with its own bytes (a context restore, a
              * reload of the same image) leaves the lift valid. */
             if (!memcmp(ls + (lo - lsa), orig, hi - lo)) continue;
             { static int _n = 0; if (PS3_LOG_FIRST(_n, 12))
                 fprintf(stderr, "[spu-ovl] img=%d code span image %d evicted by GET ea=0x%08X -> LS 0x%05X size=%u\n",
                         ctx->image_id, ctx->resident_code[slot].image_id, ea, lsa, size); }
+            /* (Dead Souls) DS_RELOC_LOG=1: every relocatable slot change, per SPU */
+            { static int on = -1; if (on < 0) on = getenv("DS_RELOC_LOG") ? 1 : 0;
+              static _Atomic int k = 0;
+              if (on && ctx->resident_code[slot].reloc && ctx->resident_code[slot].image_id >= 163 && k < 400) { k++;
+                fprintf(stderr, "[reloc] ctx=%p EVICT slot %u image %d LS 0x%05X+0x%X by GET ea=0x%08X -> LS 0x%05X size=0x%X\n",
+                        (void*)ctx, slot, ctx->resident_code[slot].image_id, base, ctx->resident_code[slot].size, ea, lsa, size); } }
+            if (ctx->resident_code[slot].reloc) ds_slot_note('E', ctx->resident_code[slot].image_id, base, ea, size);
             ctx->resident_code[slot].image_id = 0;
             ctx->ib_gen++;
         }
@@ -3489,7 +4080,30 @@ static void spu_overlay_note_get_full(spu_context* ctx, uint32_t ea, const uint8
             for (int i = s_ovl_ix_sig[ovl_ea_hash(w)]; i >= 0 && i < n_now && nc < SPU_OVL_SRC_MAX; i = s_ovl_ix_next[i])
                 cand[nc++] = (int16_t)i;
         }
-        for (int k = 0; k < s_ovl_ix_nlift && nc < SPU_OVL_SRC_MAX; k++) cand[nc++] = s_ovl_ix_lift[k];
+        /* (Dead Souls) the fixed-address lifts, prefiltered here: Dead Souls' ten SPU images cover nearly
+         * all of local store, so each of them was tried against every GET (~2 million a second, 5% of
+         * all CPU in a fight). A lift whose span the GET does not overlap, or whose bytes differ from
+         * the GET's in the first 8 bytes of the overlap, fails ovl_try_source's own first tests (the
+         * overlap, then the head compare) -- left out, the verdict is the same. PS3_SPU_OVL_PREFILTER=0: all. */
+        { static int pf = -1; if (__builtin_expect(pf < 0, 0)) { const char* e = getenv("PS3_SPU_OVL_PREFILTER"); pf = !(e && *e == '0'); }
+          for (int k = 0; k < s_ovl_ix_nlift && nc < SPU_OVL_SRC_MAX; k++) {
+              const int idx = s_ovl_ix_lift[k];
+              if (pf) {
+                  const spu_ovl_src* o = &s_ovl_src[idx];
+                  if (o->lift_lsa) {
+                      const uint32_t lo = lsa > o->lift_lsa ? lsa : o->lift_lsa;
+                      const uint32_t hi = (lsa + size) < (o->lift_lsa + o->span) ? (lsa + size) : (o->lift_lsa + o->span);
+                      if (lo >= hi) continue;
+                      if (hi - lo >= 8) {
+                          uint64_t a8, b8;
+                          memcpy(&a8, vm_base + o->src_ea + (lo - o->lift_lsa), 8);
+                          memcpy(&b8, ls + (lo - lsa), 8);
+                          if (a8 != b8) continue;
+                      }
+                  }
+              }
+              cand[nc++] = (int16_t)idx;
+          } }
         if (nc >= SPU_OVL_SRC_MAX || __atomic_load_n(&s_ovl_summary_n, __ATOMIC_ACQUIRE) != n_now)
             goto walk;                  /* changed under us: the walk is always right */
         for (int a = 1; a < nc; a++) {          /* table order: the walk's first hit */
@@ -3954,7 +4568,7 @@ static __attribute__((noinline)) void spu_indirect_branch_slow(spu_context* ctx)
      * Without this, any indirect branch through such a value fails the lookup
      * and falls into branch-to-0. All lifted funcs live below SPU_LS_SIZE, so
      * masking is a no-op for already-valid targets. */
-    ctx->pc &= SPU_LS_MASK;
+    ctx->pc &= SPU_LS_MASK & ~3u;   /* (Dead Souls) and the low 2 bits, as bi does (0x266DB -> 0x266D8) */
     if (__atomic_load_n(&ctx->stop_request, __ATOMIC_RELAXED)) {   /* group terminated */
         ctx->status = SPU_STATUS_STOPPED_BY_HALT;
         spu_halt(ctx);
@@ -4155,6 +4769,20 @@ static __attribute__((noinline)) void spu_indirect_branch_slow(spu_context* ctx)
         if (ctx->resident_code[slot].image_id && !ctx->resident_code[slot].reloc)
             fn = spu_lookup(ctx->pc, ctx->resident_code[slot].image_id);
     if (!fn) fn = spu_region_content_lookup(ctx, ctx->pc);   /* (Kenzan) see spu_lifted_lookup */
+    /* (Dead Souls) DS_IBMISS=1: the first targets nothing resolves here (which path takes them next) */
+    if (!fn) { static int on = -1; if (on < 0) on = getenv("DS_IBMISS") ? 1 : 0;
+      if (on) { static uint32_t seen[32]; static _Atomic int n_seen = 0; const uint32_t key = (ctx->pc & SPU_LS_MASK) | ((uint32_t)ctx->image_id << 20);
+        int known = 0; for (int i = 0; i < n_seen && i < 32; i++) if (seen[i] == key) { known = 1; break; }
+        if (!known && n_seen < 32) { seen[n_seen++] = key;
+          char b[600]; int q = snprintf(b, sizeof b, "[ds-ibmiss] img=%d pc=0x%05X lr=0x%05X task=%d ovl=%d owner=%d depth=%d policy=%d word=%02X%02X%02X%02X",
+              ctx->image_id, ctx->pc & SPU_LS_MASK, ctx->gpr[0]._u32[0] & SPU_LS_MASK, ctx->resident_task, ctx->resident_ovl,
+              code_owner, (int)ctx->host_depth, (int)ctx->policy_mode, ctx->ls[ctx->pc & SPU_LS_MASK & ~3u], ctx->ls[(ctx->pc & SPU_LS_MASK & ~3u) + 1],
+              ctx->ls[(ctx->pc & SPU_LS_MASK & ~3u) + 2], ctx->ls[(ctx->pc & SPU_LS_MASK & ~3u) + 3]);
+          for (unsigned sl = 0; sl < SPU_RESIDENT_CODE_SLOTS && q < (int)sizeof b - 60; sl++)
+              if (ctx->resident_code[sl].image_id)
+                  q += snprintf(b + q, sizeof b - q, " | slot%u img%d 0x%05X+0x%X%s", sl, ctx->resident_code[sl].image_id,
+                                ctx->resident_code[sl].lsa, ctx->resident_code[sl].size, ctx->resident_code[sl].reloc ? "r" : "");
+          fprintf(stderr, "%s\n", b); } } }
     /* The job returned through the link register we planted: it is finished.
      * Its outermost frame ends in `bi $r0`, and r0 was 0 -- so without this the
      * return landed on LS 0, which is the job's OWN entry, and it ran a second
@@ -4205,6 +4833,22 @@ static __attribute__((noinline)) void spu_indirect_branch_slow(spu_context* ctx)
                 if (PS3_LOG_FIRST(_n, 8))
                     fprintf(stderr, "[spu] img=%d exit: synthesised stop 0x%04X at LS 0x%05X\n",
                             ctx->image_id, ctx->stop_code, p0);
+                /* (Dead Souls) a branch to LS 0 is a lost return, not an exit: say where it came from */
+                if (1) {   /* any synthesised stop: a lost return lands on data as well as on LS 0 */
+                    char b2[900]; int q2 = snprintf(b2, sizeof b2, "[spu] branch to LS 0: lr=0x%05X code_base=0x%05X r1=0x%05X; last PCs:",
+                                                   ctx->gpr[0]._u32[0] & SPU_LS_MASK, ctx->code_base, ctx->gpr[1]._u32[0] & SPU_LS_MASK);
+                    for (unsigned q = 0; q < 8 && q2 < (int)sizeof b2 - 16; q++) {
+                        unsigned idx = (ctx->pch_n + q) & 7u;
+                        q2 += snprintf(b2 + q2, sizeof b2 - q2, " 0x%05X", ctx->pch[idx]);
+                    }
+                    for (unsigned q = 0; q < SPU_RESIDENT_CODE_SLOTS && q2 < (int)sizeof b2 - 80; q++)
+                        if (ctx->resident_code[q].image_id)
+                            q2 += snprintf(b2 + q2, sizeof b2 - q2, "\n      slot %u: image %d LS 0x%05X+0x%X%s", q,
+                                           ctx->resident_code[q].image_id, ctx->resident_code[q].lsa,
+                                           ctx->resident_code[q].size, ctx->resident_code[q].reloc ? " reloc" : "");
+                    fprintf(stderr, "%s\n", b2);
+                    ds_slot_dump("branch to LS 0");
+                }
                 spu_halt(ctx);
                 return;
             }
@@ -4238,6 +4882,14 @@ static __attribute__((noinline)) void spu_indirect_branch_slow(spu_context* ctx)
                            "      last dispatched PCs (oldest first):",
                            ctx->image_id, ctx->pc, ctx->gpr[0]._u32[0] & SPU_LS_MASK,
                            interp ? "interpreting it" : "ending the job");
+            ds_slot_dump("unlifted branch");
+            /* (Dead Souls) the resident slots at that moment */
+            for (unsigned q = 0; q < SPU_RESIDENT_CODE_SLOTS && bp < (int)sizeof buf - 120; q++)
+                if (ctx->resident_code[q].image_id)
+                    bp += snprintf(buf + bp, sizeof buf - bp, "\n      slot %u: image %d LS 0x%05X+0x%X src 0x%08X%s", q,
+                                   ctx->resident_code[q].image_id, ctx->resident_code[q].lsa, ctx->resident_code[q].size,
+                                   ctx->resident_code[q].source_ea, ctx->resident_code[q].reloc ? " reloc" : "");
+            bp += snprintf(buf + bp, sizeof buf - bp, "\n      PCs:");
             for (unsigned q = 0; q < 8; q++) {
                 unsigned idx = (ctx->pch_n + q) & 7u;
                 if (ctx->pch_n > q || ctx->pch[idx])
@@ -4814,7 +5466,10 @@ void spu_indirect_branch(spu_context* ctx)
      * inside the recorder's wrapper (spu_jobrec.c), which comes back here for
      * the job's entry. */
     if (__builtin_expect(g_spu_jobrec_mode != 0, 0) && spu_jobrec_job_call(ctx)) return;
-    const uint32_t pc = ctx->pc & SPU_LS_MASK;
+    ctx->pc &= SPU_LS_MASK & ~3u;   /* (Dead Souls) bi ignores the low 2 bits of the target */
+    { extern void spu_reloc_job_entry(spu_context* ctx);
+      spu_reloc_job_entry(ctx); }
+    const uint32_t pc = ctx->pc;
     /* PS3_SPU_IRQ_FASTIB (default 1): while an interrupt's register save is
      * armed, every branch went to the slow resolver for the one thing it does
      * differently -- spu_irq_regs_maybe_restore, which acts only on an
@@ -4849,7 +5504,16 @@ void spu_indirect_branch(spu_context* ctx)
         if (__builtin_expect(ib_on < 0, 0)) ib_on = spu_ibcache_init();
         typeof(&ctx->ib_cache[0]) ce = NULL;
         const uint32_t reg_gen = __atomic_load_n(&g_spu_reg_gen, __ATOMIC_ACQUIRE);
-        if (ib_on && !(pc >= SPU_TASKSET_TASK_LO && (s_task_elf_count || s_task_entry_count))) {
+        /* (Dead Souls, 2026-11-27) PS3_SPU_IB_TASKCACHE (default 1; 0 = as before): task code too. A SPURS
+         * task's address (pc >= SPU_TASKSET_TASK_LO) used to skip the cache, as tasks share the task area
+         * one after another -- so gs_task's dispatcher, ~80k indirect calls a second, walked the resident
+         * slots and the registry every time (~5% of its thread, plus the stale checks). An entry for task
+         * code is taken only for the same resident task (rt, computed above for this branch) and only
+         * from a resident slot whose code word at pc is still the image's (the stale check below). */
+        static int s_ib_taskcache = -1;
+        if (__builtin_expect(s_ib_taskcache < 0, 0)) { const char* e = getenv("PS3_SPU_IB_TASKCACHE"); s_ib_taskcache = !(e && e[0] == '0'); }
+        const int task_pc = pc >= SPU_TASKSET_TASK_LO && (s_task_elf_count || s_task_entry_count);
+        if (ib_on && (!task_pc || s_ib_taskcache)) {
             ce = &ctx->ib_cache[(pc >> 2) & (SPU_IB_CACHE_SIZE - 1)];
             /* PS3_SPU_IBCACHE_SLOT (default 1): an entry a resident code slot
              * resolved (slot >= 0) came from that slot's image and the registry
@@ -4859,8 +5523,9 @@ void spu_indirect_branch(spu_context* ctx)
              * job manager's own branches missed after each one). Slot changes
              * still bump ib_gen; the slot's word is re-checked as before. */
             if (ce->fn && ce->pc == pc && ce->gen == ctx->ib_gen && ce->reg_gen == reg_gen &&
+                (task_pc ? (ce->slot >= 0 && ce->task == rt && ce->img == ctx->image_id) :
                 ((ce->slot >= 0 && spu_ibcache_slot_on()) ||
-                 (ce->img == ctx->image_id && ce->ovl == ctx->resident_ovl && ce->task == ctx->resident_task))) {
+                 (ce->img == ctx->image_id && ce->ovl == ctx->resident_ovl && ce->task == ctx->resident_task)))) {
                 const int cs = ce->slot;
                 if (cs < 0 || !spu_slot_word_stale(ctx, (unsigned)cs, pc)) {
                     if (cs >= 0 && ctx->resident_code[cs].reloc) ctx->code_base = ctx->resident_code[cs].lsa;
@@ -4892,9 +5557,9 @@ void spu_indirect_branch(spu_context* ctx)
         if (!fn) goto slow;
         /* A stale slot that covered pc makes the answer depend on LS words
          * this entry would not re-check: not cached. */
-        if (ce && !stale_seen) {
+        if (ce && !stale_seen && (!task_pc || owner_slot >= 0)) {   /* task code: only what a resident slot holds */
             ce->pc = pc; ce->gen = ctx->ib_gen; ce->reg_gen = reg_gen;
-            ce->img = ctx->image_id; ce->ovl = ctx->resident_ovl; ce->task = ctx->resident_task;
+            ce->img = ctx->image_id; ce->ovl = ctx->resident_ovl; ce->task = task_pc ? rt : ctx->resident_task;
             ce->slot = owner_slot; ce->fn = fn;
         }
     have_fn:
@@ -5019,3 +5684,129 @@ void spu_trace_rt(spu_context* ctx, uint32_t rt)
 #ifdef __cplusplus
 }
 #endif
+
+/* (Dead Souls) spu_resident_slot_stale: the slot at lsa no longer holds its module at `at`.
+ * If the bytes there now are those of a registered relocatable module loaded at the same lsa
+ * (its first 64 bytes at lsa and its word at `at`), the slot becomes that module's. 1 = done.
+ * PS3_SPU_RELOC_REIDENT=0: off. */
+int spu_ovl_reidentify_reloc(spu_context* ctx, unsigned slot, uint32_t at)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("PS3_SPU_RELOC_REIDENT"); on = !(e && e[0] == '0'); }
+    if (!on) return 0;
+    const uint32_t lsa = ctx->resident_code[slot].lsa;
+    const int n = s_ovl_src_count;
+    for (int i = 0; i < n; i++) {
+        const spu_ovl_src* o = &s_ovl_src[i];
+        if (!o->reloc || !o->span || o->image_id == ctx->resident_code[slot].image_id) continue;
+        if (at < lsa || at + 4 > lsa + o->span || lsa + o->span > SPU_LS_SIZE) continue;
+        if (memcmp(ctx->ls + lsa, vm_base + o->src_ea, 16) != 0) continue;   /* see spu_region_content_lookup */
+        if (memcmp(ctx->ls + (at & ~15u), vm_base + o->src_ea + ((at & ~15u) - lsa), 16) != 0) continue;
+        { static _Atomic int k = 0;
+          if (k < 16) { k++;
+              fprintf(stderr, "[spu-ovl] img=%d slot %u at LS 0x%05X: image %d -> %d (src 0x%08X+0x%X), found by its bytes\n",
+                      ctx->image_id, slot, lsa, ctx->resident_code[slot].image_id, o->image_id, o->src_ea, o->span); } }
+        ds_slot_note('I', o->image_id, lsa, at, 0);
+        ctx->resident_code[slot].image_id = o->image_id;
+        ctx->resident_code[slot].size = o->span;
+        ctx->resident_code[slot].source_ea = o->src_ea;
+        ctx->resident_code[slot].reloc = 1;
+        ctx->ib_gen++;
+        { extern void spu_slots_evict_overlap_ext(spu_context*, unsigned, uint32_t, uint32_t);
+          spu_slots_evict_overlap_ext(ctx, slot, lsa, o->span); }
+        return 1;
+    }
+    return 0;
+}
+
+
+/* (Dead Souls) spu_slot_word_stale: a relocatable slot whose module head is no longer at its
+ * lsa. Another registered module whose head is there takes the slot over; else the slot does
+ * not answer for this address (content lookup or the interpreter does). 1 = stale. */
+int spu_reloc_head_stale(spu_context* ctx, unsigned slot, uint32_t pc)
+{
+    if (spu_ovl_reidentify_reloc(ctx, slot, pc & 0x3FFFCu)) return 0;
+    ds_slot_note('X', ctx->resident_code[slot].image_id, ctx->resident_code[slot].lsa, pc, 0);
+    { static _Atomic int n = 0;
+      if (n < 16) { n++;
+          const uint32_t l = ctx->resident_code[slot].lsa;
+          fprintf(stderr, "[spu-ovl] img=%d reloc slot %u (image %d LS 0x%05X) head changed (pc 0x%05X): LS %02X%02X%02X%02X\n",
+                  ctx->image_id, slot, ctx->resident_code[slot].image_id, l, pc & 0x3FFFCu,
+                  ctx->ls[l], ctx->ls[l + 1], ctx->ls[l + 2], ctx->ls[l + 3]); } }
+    return 1;
+}
+
+void spu_slots_evict_overlap_ext(spu_context* ctx, unsigned keep, uint32_t lsa, uint32_t span)
+{
+    spu_slots_evict_overlap(ctx, keep, lsa, span);
+}
+
+/* (Dead Souls) is `ea` the start of a registered relocatable module (a job load)? */
+static int spu_ovl_is_reloc_source(uint32_t ea)
+{
+    const int n = s_ovl_src_count;
+    for (int i = 0; i < n; i++)
+        if (s_ovl_src[i].reloc && s_ovl_src[i].src_ea == ea) return 1;
+    return 0;
+}
+
+
+/* (Dead Souls) A job call: a branch to <base>+0x0/0x2C/0x3C where <base> holds the first 16 bytes
+ * of a registered relocatable module (at its entry they are always intact). The module becomes
+ * the slot at <base> and whatever overlaps it goes -- the same state a fresh context has, which
+ * is how the job replays (PS3_JOBREPLAY, PS3_JOBREC_DS) pass bit for bit, while the slots carried
+ * over from earlier calls (the kernel keeps several copies at shifting addresses, zeroes heads,
+ * fills buffers inside modules) lost track of which copy runs. PS3_SPU_RELOC_ENTRY=0: off. */
+void spu_reloc_job_entry(spu_context* ctx)
+{
+    /* a module's base is 16-byte aligned (the kernel DMAs it in), so an entry at +0x0 ends in 0 and
+     * one at +0x2C/+0x3C in 0xC: every other target is no job call (7 of 8 indirect branches) */
+    { const uint32_t lo = ctx->pc & 15u; if (lo != 0u && lo != 0xCu) return; }
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("PS3_SPU_RELOC_ENTRY"); on = !(e && e[0] == '0'); }
+    if (!on) return;
+    static uint32_t heads[16]; static int nheads = -1; static int himg[16]; static uint32_t hea[16], hspan[16];
+    if (__builtin_expect(nheads < 0, 0)) {          /* the registered reloc modules' first words */
+        int k = 0;
+        for (int i = 0; i < s_ovl_src_count && k < 16; i++)
+            if (s_ovl_src[i].reloc && s_ovl_src[i].span >= 64) {
+                memcpy(&heads[k], vm_base + s_ovl_src[i].src_ea, 4);
+                himg[k] = s_ovl_src[i].image_id; hea[k] = s_ovl_src[i].src_ea; hspan[k] = s_ovl_src[i].span; k++;
+            }
+        nheads = k;
+    }
+    if (!nheads) return;
+    const uint32_t pc = ctx->pc & SPU_LS_MASK;
+    static const uint32_t offs[3] = { 0x0u, 0x2Cu, 0x3Cu };
+    for (unsigned o = 0; o < 3; o++) {
+        if (pc < offs[o]) continue;
+        const uint32_t b = pc - offs[o];
+        if (b & 15u) continue;
+        uint32_t w; memcpy(&w, ctx->ls + b, 4);
+        for (int k = 0; k < nheads; k++) {
+            if (w != heads[k] || b + hspan[k] > SPU_LS_SIZE) continue;
+            if (memcmp(ctx->ls + b, vm_base + hea[k], 16)) continue;
+            int use = -1;
+            for (unsigned sl = 0; sl < SPU_RESIDENT_CODE_SLOTS; ++sl)
+                if (ctx->resident_code[sl].image_id && ctx->resident_code[sl].lsa == b) { use = (int)sl; break; }
+            if (use >= 0 && ctx->resident_code[use].image_id == himg[k] && ctx->resident_code[use].reloc) {
+                spu_slots_evict_overlap(ctx, (unsigned)use, b, hspan[k]);   /* already right: clear the rest */
+                return;
+            }
+            for (unsigned sl = 0; sl < SPU_RESIDENT_CODE_SLOTS && use < 0; ++sl)
+                if (!ctx->resident_code[sl].image_id) use = (int)sl;
+            for (unsigned sl = 0; sl < SPU_RESIDENT_CODE_SLOTS && use < 0; ++sl)
+                if (spu_slot_dead(ctx, sl)) use = (int)sl;
+            if (use < 0) return;
+            ctx->resident_code[use].lsa = b;
+            ctx->resident_code[use].size = hspan[k];
+            ctx->resident_code[use].source_ea = hea[k];
+            ctx->resident_code[use].image_id = himg[k];
+            ctx->resident_code[use].reloc = 1;
+            ctx->ib_gen++;
+            ds_slot_note('J', himg[k], b, pc, 0);
+            spu_slots_evict_overlap(ctx, (unsigned)use, b, hspan[k]);
+            return;
+        }
+    }
+}

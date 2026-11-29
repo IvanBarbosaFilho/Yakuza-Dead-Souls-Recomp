@@ -1,3 +1,7 @@
+#ifndef _WIN32
+#define _GNU_SOURCE 1
+#include <dlfcn.h>
+#endif
 #include <time.h>
 /*
  * ps3recomp - Event queue and event flag syscalls (implementation)
@@ -763,6 +767,27 @@ static int event_queue_push(sys_event_queue_info* q, const sys_event_t* evt)
         /* EBUSY to the sender, as on the console (127 events at most there too) */
         ps3_lim_full(&s_lim_evq_depth, "queue %d (key 0x%llX) full at %d events",
                      (int)(q - g_sys_event_queues) + 1, (unsigned long long)q->key, q->capacity);
+        /* (Dead Souls) who pushed into the full queue: the event is lost (EBUSY), and queue 3
+         * (2 deep, key 0x8000CAFE02460300) filling cost 10 s stops with its receiver's 9 s
+         * timeout. The first 12 per queue name the host caller chain and the event. */
+#ifndef _WIN32
+        { static unsigned char s_who[SYS_EVENT_QUEUE_MAX + 1];
+          const unsigned qi = (unsigned)(q - g_sys_event_queues) + 1u;
+          if (qi <= SYS_EVENT_QUEUE_MAX && s_who[qi] < 12) {
+              s_who[qi]++;
+              void* ra[3] = { __builtin_return_address(0), __builtin_extract_return_addr(__builtin_return_address(1)), NULL };
+              char b[600]; int p = snprintf(b, sizeof b, "[evq-full] queue %u: event src=0x%llX d1=0x%llX d2=0x%llX d3=0x%llX from",
+                                            qi, (unsigned long long)evt->source, (unsigned long long)evt->data1,
+                                            (unsigned long long)evt->data2, (unsigned long long)evt->data3);
+              for (int k = 0; k < 2 && ra[k]; k++) {
+                  Dl_info di; memset(&di, 0, sizeof di);
+                  if (dladdr(ra[k], &di) && di.dli_sname)
+                      p += snprintf(b + p, sizeof b - p, " %s+0x%lx", di.dli_sname, (unsigned long)((char*)ra[k] - (char*)di.dli_saddr));
+                  else p += snprintf(b + p, sizeof b - p, " %p", ra[k]);
+              }
+              fprintf(stderr, "%s\n", b);
+          } }
+#endif
 #ifdef _WIN32
         LeaveCriticalSection(&q->lock);
 #else

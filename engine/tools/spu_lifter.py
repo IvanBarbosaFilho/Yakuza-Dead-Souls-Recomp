@@ -1113,6 +1113,8 @@ class SPULifter:
         self.const_bi: dict = {}
         # {function addr: continuation or None} (load_native_entries, SPU_NATIVE_FILE).
         self.native_entries: dict = {}
+        # {insn addr: action} (SPU_RAISE_FILE, tools/gs_task/spudemand.py's raise_plan.json)
+        self.raise_plan: dict = {}
         # SPU_PATCH_FILE (load_spu_patches): the switches, {addr: (slot, original, [alts])}
         # of this image, and the addresses lifted with their alternatives so far.
         self.patch_switches: list = []
@@ -1275,6 +1277,27 @@ class SPULifter:
         def ra(): return _reg(ops[1])
         def rb(): return _reg(ops[2])
         def g(i): return f"ctx->gpr[{i}]"
+
+        # (Dead Souls) SPU_RAISE_FILE: raised idioms (spu_helpers.h spu_rz_*, tools/gs_task/spudemand.py)
+        act = self.raise_plan.get(addr) if self.raise_plan else None
+        if act:
+            kind = act[0]
+            if kind == "skip":
+                return "/* raised */;"
+            if kind == "st32" and mn in ("stqd", "stqx"):
+                if mn == "stqd":
+                    disp, base = _disp_base(ops[1])
+                    a_expr = f"{g(base)}._u32[0] + {disp}"
+                else:
+                    a_expr = f"{g(ra())}._u32[0] + {g(rb())}._u32[0]"
+                return f"spu_rz_st32(ctx, {a_expr}, {g(int(act[1]))});"
+            if kind == "ld32" and mn == "rotqby":
+                b_, d_, rbr, q_ = int(act[1]), int(act[2]), int(act[3]), int(act[4])
+                a_expr = f"{g(b_)}._u32[0] + {d_}"
+                if q_ < 0:
+                    return f"{g(rt())} = spu_rz_ld32(ctx, {a_expr}, {g(rbr)});"
+                return f"{g(rt())} = spu_rz_ld32q(ctx, {a_expr}, {g(q_)}, {g(rbr)});"
+            raise ValueError(f"SPU_RAISE_FILE: action {act} does not fit {mn} at 0x{addr:X}")
 
         # ---- nop / sync / stop ----
         if mn in ("nop", "lnop"):
@@ -1766,10 +1789,27 @@ class SPULifter:
             lines.append("}")
             lines.append("")
         weak = "__attribute__((weak)) " if getattr(self, "weak_emit", False) else ""
+        # SPU_LIFT_PROBE=1 (a probe build, for experiments; never a release): every function starts
+        # with a check of the engine's kill list (DS_SPU_KILL=<prefix>:<addr hex>[,...], engine
+        # spu_channels.c spu_probe_kill): a listed function returns at once, as if its body were
+        # `bi $lr`. Without DS_SPU_KILL each check is one load of a constant-false flag.
+        probe = os.environ.get("SPU_LIFT_PROBE", "0") == "1"
+        if probe:
+            lines.append("#include <stdlib.h>")
+            lines.append("extern int spu_probe_kill(const char* image, unsigned addr, spu_context* ctx);")
+            lines.append(f"static int {self.prefix}probe_on;")
+            lines.append(f"__attribute__((constructor)) static void {self.prefix}probe_init(void) {{ "
+                         f"const char* e = getenv(\"DS_SPU_KILL\"); const char* g = getenv(\"DS_SPU_EDGES\"); "
+                         f"const char* d = getenv(\"DS_SPU_DIFF\"); const char* jf = getenv(\"PS3_JOBREC_FN\"); "
+                         f"{self.prefix}probe_on = (e && *e) || (g && *g == '1') || (d && *d) || (jf && *jf); }}")
+            lines.append("")
         cg = _CgState()
         cg_at = len(lines)          # the speculative sites' counters go here (count known at the end)
         for f in self.functions:
             lines.append(f"void {weak}{f.name}(spu_context* ctx) {{")
+            if probe:
+                lines.append(f"    if (__builtin_expect({self.prefix}probe_on, 0) && "
+                             f"spu_probe_kill(\"{self.prefix.rstrip('_')}\", 0x{f.start_addr:X}u, ctx)) return;")
             if self.reg_locals:
                 body = reg_localize(f.body_lines)
             elif self.cg_dse or self.cg_spec:
@@ -2059,6 +2099,10 @@ def main() -> None:
         lifter.const_bi = compute_const_bi_targets(insns, bounds, lifter.bi_r0_jump, lifter.link_return)
         print(f"  {len(lifter.const_bi)} constant-target `bi` site(s) (--const-bi: a guarded goto "
               f"where the target is in the same function)")
+    rp = os.environ.get("SPU_RAISE_FILE", "")
+    if rp and os.path.isfile(rp):
+        lifter.raise_plan = {int(k, 0): v for k, v in json.load(open(rp)).items()}
+        print(f"  {len(lifter.raise_plan)} raised instruction(s) (SPU_RAISE_FILE)")
     lifter.native_entries = load_native_entries(args.symbol_prefix or "")
     if lifter.native_entries:
         starts = {s for s, e in bounds}
@@ -2080,8 +2124,24 @@ def main() -> None:
             seeds |= {int(x, 0) for x in args.extra_funcs.split(",") if x.strip()}
         groups = merge_chunk_groups(insns, bounds, args.max_group_insns,
                                     entry_points=seeds)
+        # bisecting a merge (SPU_LIFT_MERGE_ONLY / SPU_LIFT_MERGE_SKIP = group starts, hex, comma
+        # separated; a range lo-hi selects every group start in it): keep only / drop those groups
+        def _sel(v):
+            out = []
+            for t in filter(None, (x.strip() for x in v.split(","))):
+                lo, _, hi = t.partition("-")
+                out.append((int(lo, 16), int(hi or lo, 16)))
+            return lambda a: any(lo <= a <= hi for lo, hi in out)
+        if os.environ.get("SPU_LIFT_MERGE_ONLY"):
+            f_ = _sel(os.environ["SPU_LIFT_MERGE_ONLY"]); groups = {k: v for k, v in groups.items() if f_(k)}
+        if os.environ.get("SPU_LIFT_MERGE_SKIP"):
+            f_ = _sel(os.environ["SPU_LIFT_MERGE_SKIP"]); groups = {k: v for k, v in groups.items() if not f_(k)}
         print(f"  {len(groups)} merged function group(s) "
               f"(--merge-chunks, max {args.max_group_insns} insns)")
+        if os.environ.get("SPU_LIFT_PRINT_GROUPS"):
+            with open(os.environ["SPU_LIFT_PRINT_GROUPS"], "w") as gf:
+                for gs_, ge_ in sorted(groups.items()):
+                    gf.write(f"{gs_:X} {ge_:X}\n")
     for s, e in bounds:
         lifter.lift_function(insns, s, groups.get(s, e))
 

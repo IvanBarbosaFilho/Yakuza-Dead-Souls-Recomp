@@ -158,11 +158,14 @@ static void* kz_dump_thread(void* arg)
 /* KZ_FLIPMARK=1: once a second, "[kzflips] <s> s flips=<n>" -- the guest flip count the
  * PAD_CLOCK=flips schedule of PAD_SCRIPT runs on, lined up with the [fs] opens around it. */
 extern "C" unsigned cellGcm_flip_request_count(void);
+extern "C" unsigned cellGcm_vblank_ticks(void);
+extern "C" unsigned cellGcm_vblank_delivered(void);
 static void* kz_flipmark_thread(void*)
 {
     for (unsigned s = 1;; s++) {
         sleep(1);
-        fprintf(stderr, "[kzflips] %u s flips=%u\n", s, cellGcm_flip_request_count());
+        fprintf(stderr, "[kzflips] %u s flips=%u vbl=%u vh=%u\n", s, cellGcm_flip_request_count(),
+                cellGcm_vblank_ticks(), cellGcm_vblank_delivered());
         /* the main thread's stack pointer: it ended up 256 KB down a callback stack in the
          * 0xD0 region (crash at the first cutscene); say when it leaves the main stack */
         if (&g_ppu_main_ctx && g_ppu_main_ctx) {

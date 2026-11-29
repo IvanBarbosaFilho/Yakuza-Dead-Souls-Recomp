@@ -4440,7 +4440,8 @@ static void vk_frame_limit(void)
     const LONGLONG per = (LONGLONG)(period_s * (double)freq.QuadPart);
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
-    if (!next || now.QuadPart - next > per) next = now.QuadPart;   /* first frame, or late: new beat */
+    /* (Dead Souls) late = go now and restart the beat (see the POSIX branch) */
+    if (!next || now.QuadPart >= next + per) next = now.QuadPart;   /* first frame, or late: new beat */
     else next += per;
     for (;;) {
         QueryPerformanceCounter(&now);
@@ -4462,7 +4463,13 @@ static void vk_frame_limit(void)
     const long long per = (long long)(period_s * 1e9);
     long long n = (long long)now.tv_sec * 1000000000ll + now.tv_nsec;
     long long t = (long long)next.tv_sec * 1000000000ll + next.tv_nsec;
-    if (!t || n - t > per) t = n; else t += per;
+    /* (Dead Souls) a frame already past its slot goes at once and the beat restarts from it. It used
+     * to be held to the NEXT beat whenever it was late by less than a period: a 20 ms frame shown at
+     * 33 ms, every slow frame a 30 fps one (heavy map: 4.6 ms mean, 16 ms max in this sleep, 53 fps
+     * with the RSX thread half idle). PS3RECOMP_FPS_CAP_BEAT=1: the old fixed beat. */
+    static int beat = -1; if (beat < 0) { const char* e = getenv("PS3RECOMP_FPS_CAP_BEAT"); beat = e && *e == '1'; }
+    if (beat) { if (!t || n - t > per) t = n; else t += per; }
+    else if (!t || n >= t + per) t = n; else t += per;
     next.tv_sec = t / 1000000000ll; next.tv_nsec = t % 1000000000ll;
     if (t > n) clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
 #endif
@@ -4733,6 +4740,9 @@ static void vk_present_async(void)
 static void vk_mg_frame(void);   /* PS3RECOMP_VK_MERGE_STATS */
 static void vk_present_window(void)
 {
+    /* (Dead Souls) no window (PS3RECOMP_VK_WINDOW=0): nothing to show, but the cap's beat, so a frame
+     * dump (PS3RECOMP_VK_DUMP, the readback path that ends here) runs at the game's pace too */
+    if (!s_vk.windowed) { vk_batch_flush(); vk_frame_limit(); return; }
     vk_mg_frame();
     vk_vram_frame();                            /* (lowend) PS3RECOMP_VRAM_LOG */
 #ifndef VK_TQ_NO_ASYNC_PRESENT
@@ -4752,9 +4762,32 @@ static void vk_present_window(void)
     vk_present_window_body();
     s_tq.direct = was;
 }
+/* (Dead Souls) PS3RECOMP_VK_PRESENT_STATS=1: where a windowed present's time goes, every 5 s:
+ * mean / max ms of acquire, vk_begin (a frame-in-flight slot: the GPU), the recording up to the
+ * submit, the submit, the fence wait, the frame cap and vkQueuePresentKHR */
+enum { PS_ACQ, PS_BEGIN, PS_REC, PS_SUBMIT, PS_FENCE, PS_CAP, PS_QP, PS_N };
+static struct { u64 sum[PS_N], max[PS_N], t0, n; int on; } s_ps = { .on = -1 };
+static inline void vk_ps_add(int k, u64 ns) { if (s_ps.on > 0) { s_ps.sum[k] += ns; if (ns > s_ps.max[k]) s_ps.max[k] = ns; } }
+static void vk_ps_frame(void)
+{
+    if (s_ps.on < 0) { const char* e = getenv("PS3RECOMP_VK_PRESENT_STATS"); s_ps.on = e && *e == '1'; }
+    if (s_ps.on <= 0) return;
+    const u64 now = ps3_ft_now();
+    if (!s_ps.t0) s_ps.t0 = now;
+    s_ps.n++;
+    if (now - s_ps.t0 >= 5000000000ull && s_ps.n) {
+        static const char* nm[PS_N] = { "acquire", "begin(gpu slot)", "record", "submit", "fence", "frame cap", "queue present" };
+        fprintf(stderr, "[present-stats] %llu presents:", (unsigned long long)s_ps.n);
+        for (int k = 0; k < PS_N; k++)
+            fprintf(stderr, " %s %.2f/%.1f", nm[k], s_ps.sum[k] / 1e6 / s_ps.n, s_ps.max[k] / 1e6);
+        fprintf(stderr, " ms (mean/max)\n");
+        memset(s_ps.sum, 0, sizeof s_ps.sum); memset(s_ps.max, 0, sizeof s_ps.max); s_ps.n = 0; s_ps.t0 = now;
+    }
+}
 static void vk_present_window_body(void)
 {
     if (!s_vk.windowed || !s_vk.swapchain || s_sc_minimized) return;
+    vk_ps_frame();
     if (s_present_dirty) {                  /* [overlay] present mode / fullscreen changed live */
         s_present_dirty = 0;
         vk_swapchain_lost();
@@ -4766,6 +4799,7 @@ static void vk_present_window_body(void)
     VkResult r = pvkAcquireNextImageKHR(s_vk.device, s_vk.swapchain, vk_acquire_timeout(),
                                         s_vk.sem_acquire, VK_NULL_HANDLE, &idx);
     vk_pt_note(0, ps3_ft_now() - ta);
+    vk_ps_add(PS_ACQ, ps3_ft_now() - ta);
     /* not shown: the frame stays open and goes with the next one, as on a failed acquire */
     if (r == VK_TIMEOUT || r == VK_NOT_READY) { vk_pt_skip(r); return; }
     if (r == VK_ERROR_OUT_OF_DATE_KHR) { vk_swapchain_lost(); return; }
@@ -4778,7 +4812,9 @@ static void vk_present_window_body(void)
      * submit and wait; either way no batch is left marked open. */
     const int was_batch = s_batch.recording;
     if (was_batch) vk_flush_note(__LINE__, s_batch.draws);
+    const u64 tb = ps3_ft_now();
     if (vk_begin()) return;                 /* batched: ends the open pass */
+    const u64 tr = ps3_ft_now(); vk_ps_add(PS_BEGIN, tr - tb);
     s_batch.recording = 0;
     vk_image* const di = vk_disp_img();     /* [res] the scaled display image when on */
     const u32 di_w = vk_disp_w(), di_h = vk_disp_h();
@@ -4842,7 +4878,10 @@ static void vk_present_window_body(void)
         .signalSemaphoreCount = 1, .pSignalSemaphores = &s_vk.sc_done[idx],
     };
     pvkResetFences(s_vk.device, 1, &s_vk.fence);
-    if (pvkQueueSubmit(s_vk.queue, 1, &si, s_vk.fence) != VK_SUCCESS) {
+    const u64 ts = ps3_ft_now(); vk_ps_add(PS_REC, ts - tr);
+    const VkResult rs = pvkQueueSubmit(s_vk.queue, 1, &si, s_vk.fence);
+    const u64 tf = ps3_ft_now(); vk_ps_add(PS_SUBMIT, tf - ts);
+    if (rs != VK_SUCCESS) {
         VK_LOG("vkQueueSubmit (window) failed\n");
         if (was_batch) vk_batch_completed();   /* nothing in flight: free it anyway */
         return;
@@ -4857,19 +4896,23 @@ static void vk_present_window_body(void)
         if (was_batch) vk_batch_completed();
         vk_shot_fence_done(s_vk.fence);        /* (rsx5) */
     }
+    vk_ps_add(PS_FENCE, ps3_ft_now() - tf);
 
     VkPresentInfoKHR pi = {
         .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
         .waitSemaphoreCount = 1, .pWaitSemaphores = &s_vk.sc_done[idx],
         .swapchainCount = 1, .pSwapchains = &s_vk.swapchain, .pImageIndices = &idx,
     };
+    const u64 tl = ps3_ft_now();
     vk_frame_limit();
 #ifdef _WIN32
     vk_rdoc_poll();
 #endif
     const u64 tp = ps3_ft_now();             /* (rsx5) */
+    vk_ps_add(PS_CAP, tp - tl);
     r = pvkQueuePresentKHR(s_vk.queue, &pi);
     vk_pt_note(1, ps3_ft_now() - tp);
+    vk_ps_add(PS_QP, ps3_ft_now() - tp);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) vk_swapchain_lost();
     else if (r != VK_SUCCESS) VK_LOG("vkQueuePresentKHR failed (VkResult %d)\n", (int)r);
     if (fif) vk_fif_advance();
@@ -4914,7 +4957,9 @@ static void vk_cb_present(void* ud, u32 buffer_id)
           if (vk_window_ready()) vk_present_window();
           else {
               vk_batch_flush();
-              if (s_sc_minimized) vk_frame_limit();   /* minimized: keep the game's pace */
+              /* minimized, or (Dead Souls) no window at all (PS3RECOMP_VK_WINDOW=0, background tests):
+               * keep the game's pace -- the menu flipped ~90 times a second windowless */
+              if (s_sc_minimized || !s_vk.windowed) vk_frame_limit();
           }
           return;
       } }

@@ -3556,7 +3556,31 @@ static s32 pad_set_act_direct(u32 port_no, CellPadActParam* param)
     const s32 rc_ = (call); \
     pad_slow_call(name, t0_); \
     return rc_
-s32 cellPadGetData(u32 port_no, CellPadData* data_guest) { PAD_TIMED("cellPadGetData", pad_get_data(port_no, data_guest)); }
+/* (Dead Souls) DS_PADLOG=1: every change of what cellPadGetData hands the title (port, rc, len,
+ * the two digital button words) and a count of calls per second -- does input reach the title? */
+static s32 ds_pad_get_data_logged(u32 port_no, CellPadData* data_guest)
+{
+    s32 rc = pad_get_data(port_no, data_guest);
+    static int on = -1; if (on < 0) on = getenv("DS_PADLOG") ? 1 : 0;
+    if (on && data_guest) {
+        extern uint8_t* vm_base;
+        const uint8_t* d = vm_base + (uint32_t)(uintptr_t)data_guest;
+        const int32_t len = (int32_t)((uint32_t)d[0] << 24 | (uint32_t)d[1] << 16 | (uint32_t)d[2] << 8 | d[3]);
+        const unsigned b2 = (unsigned)d[8] << 8 | d[9], b3 = (unsigned)d[10] << 8 | d[11];
+        static unsigned last[8] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+        static unsigned calls; static time_t sec;
+        calls++;
+        const unsigned key = (unsigned)(rc & 0xFF) << 24 | (len > 0 ? 1u << 23 : 0) | b2 << 8 | (b3 & 0xFF);
+        if (port_no < 8 && key != last[port_no] && (len > 0 || last[port_no] == 0xFFFFFFFFu)) {
+            last[port_no] = key;
+            fprintf(stderr, "[dspad] port=%u rc=%08X len=%d d1=%04X d2=%04X\n", port_no, (unsigned)rc, len, b2, b3);
+        }
+        time_t now = time(NULL);
+        if (now != sec) { if (sec) fprintf(stderr, "[dspad] %u calls/s\n", calls); sec = now; calls = 0; }
+    }
+    return rc;
+}
+s32 cellPadGetData(u32 port_no, CellPadData* data_guest) { PAD_TIMED("cellPadGetData", ds_pad_get_data_logged(port_no, data_guest)); }
 s32 cellPadGetInfo(CellPadInfo2* info)                   { PAD_TIMED("cellPadGetInfo", pad_get_info(info)); }
 s32 cellPadGetInfo2(CellPadInfo2* info_guest)            { PAD_TIMED("cellPadGetInfo2", pad_get_info2(info_guest)); }
 s32 cellPadPeriphGetInfo(CellPadPeriphInfo* info_guest)  { PAD_TIMED("cellPadPeriphGetInfo", pad_periph_get_info(info_guest)); }

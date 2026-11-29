@@ -2564,4 +2564,45 @@ static inline __attribute__((always_inline)) void spu_img_restore_inl(spu_contex
 #define spu_img_restore(ctx, s) spu_img_restore_inl((ctx), (s))
 #endif
 
+
+/* (Dead Souls, 2026-11-28) RAISED SPU IDIOMS -- spu_lifter.py SPU_RAISE_FILE (tools/gs_task/spudemand.py).
+ * The SPU compiler reads a 32-bit word as `lqd q,(a)` + `rotqby v,q,a` and writes one as `lqd q,(a)` +
+ * `cwd m,(a)` + `shufb q2,v,q,m` + `stqd q2,(a)`. Where the demanded-lanes analysis proves only v's
+ * preferred word is used, the temporaries have no other use and nothing writes the local store in
+ * between, the lift emits one of these instead. The other lanes of a raised load are zero: the analysis
+ * proved nothing reads them (every register live at a call, an indirect branch or an exit is demanded
+ * whole, so such a value never reaches one). With the LS debug probes on (SPU_LS_DBG_ON) they take the
+ * full quad path, so the probes still see every access. */
+static inline __attribute__((always_inline)) u128 spu_rz_pref(uint32_t v)
+{
+    u128 r; r._u32[0] = v; r._u32[1] = 0; r._u32[2] = 0; r._u32[3] = 0; return r;
+}
+static inline __attribute__((always_inline)) u128 spu_rz_ld32(spu_context* ctx, uint32_t a, u128 rb)
+{
+    if (__builtin_expect(!(a & 3u) && !SPU_LS_DBG_ON, 1)) {
+        uint32_t w; memcpy(&w, &SPU_LS_BASE(ctx)[a & SPU_LS_MASK], 4);
+        return spu_rz_pref(SPU_BSWAP32(w));
+    }
+    return spu_rotqby(spu_ls_read128(ctx, a), rb);
+}
+static inline __attribute__((always_inline)) u128 spu_rz_ld32q(spu_context* ctx, uint32_t a, u128 q, u128 rb)
+{
+    if (__builtin_expect(!(a & 3u) && !SPU_LS_DBG_ON, 1)) {
+        uint32_t w; memcpy(&w, &SPU_LS_BASE(ctx)[a & SPU_LS_MASK], 4);
+        return spu_rz_pref(SPU_BSWAP32(w));
+    }
+    return spu_rotqby(q, rb);
+}
+static inline __attribute__((always_inline)) void spu_rz_st32(spu_context* ctx, uint32_t a, u128 v)
+{
+    if (__builtin_expect(!SPU_LS_DBG_ON, 1)) {
+        const uint32_t w = SPU_BSWAP32(v._u32[0]);
+        memcpy(&SPU_LS_BASE(ctx)[a & (SPU_LS_MASK & ~3u)], &w, 4);
+        return;
+    }
+    u128 q = spu_ls_read128(ctx, a);
+    q._u32[(a >> 2) & 3u] = v._u32[0];
+    spu_ls_write128(ctx, a, q);
+}
+
 #endif /* SPU_HELPERS_H */

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs Ryu ga Gotoku Kenzan! (BLJM-60064) on the LLE engine (Linux/Vulkan).
+# Runs Yakuza: Dead Souls (BLUS-30826) on the LLE engine (Linux/Vulkan).
 #   ./run.sh                 play          KZ_TIMEOUT=40 ./run.sh   debug run, killed after 40 s
 # Logs: work/logs/last_run_{out,err}.txt. Extra env vars pass through.
 set -u
@@ -11,12 +11,12 @@ BIN=${KZ_EXE:-$W/build/KenzanRecomp}
 if [ -n "${KZ_ASAN:-}" ]; then BIN=$W/build-asan/KenzanRecomp; export LD_PRELOAD=/nix/store/9jr57qbn2jjcsryx36dga15ny3x6nc2a-sdl3-3.4.10-lib/lib/libSDL3.so.0
   export LD_LIBRARY_PATH=$(cat "$W/asan_ldpath.txt")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
   export ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:detect_odr_violation=0:verify_asan_link_order=0; fi
-EBOOT=$D/game/PS3_GAME/USRDIR/EBOOT.elf
+EBOOT=$W/EBOOT.elf; export PS3_VFS_ROOT=${PS3_VFS_ROOT:-$D/game}
 # kenzan.ini (the launcher's settings; the in-game menu's Frame rate writes fps= there): its fps
 # is the default when KZ_FPS is not given
-export KZ_INI=$D/kenzan.ini
+export KZ_INI=$D/deadsouls.ini
 if [ -z "${KZ_FPS:-}" ] && [ -f "$KZ_INI" ]; then KZ_FPS=$(sed -n 's/^fps=\([0-9]*\).*/\1/p' "$KZ_INI" | tail -1); fi
-export KZ_FPS=${KZ_FPS:-60}
+export KZ_FPS=${KZ_FPS:-60}   # (2026-11-27) 60, as documented below: with no ini setting it fell to 30
 # the controls (input.toml: the launcher's Controls tab and the in-game F2 > Controls both edit it)
 export PS3_INPUT_MAP=${PS3_INPUT_MAP-$D/input.toml}
 # KZ_FPS=60 (default): the community 60 FPS patch (RPCS3 patch.yml "Framerate - Core: 60 FPS", Pakundo)
@@ -33,7 +33,7 @@ elif [ "${KZ_FPS:-60}" = 60 ] && [ -f "$W/EBOOT_60.elf" ] && [ -f "$W/build/libI
 fi
 mkdir -p "$W/hdd0" "$W/hdd1" "$W/no_flash" "$W/logs"
 rm -rf "$W/hdd1/cache"
-export PS3_TITLE="Ryu ga Gotoku Kenzan! (ps3recomp LLE)"
+export PS3_TITLE="Yakuza: Dead Souls (ps3recomp LLE)"
 export PS3_HDD0_ROOT=$W/hdd0 PS3_HDD1_ROOT=$W/hdd1 PS3_DEV_FLASH=$W/no_flash PS3_NP_STRICT_OFFLINE=1
 export PS3_GAME_MODULE=${PS3_GAME_MODULE:-$W/build/libInfamous2Game.so}
 # Kenzan GPU sync (engine/libs/video/cellGcmSys.c "(Kenzan)"): the flip-sequence semaphore 3 nobody releases.
@@ -42,6 +42,52 @@ export GCM_SEMA_ACQUIRE=${GCM_SEMA_ACQUIRE:-1} GCM_SEMA_ACQUIRE_MS=${GCM_SEMA_AC
 # first present; 2026-11-22), none with it off. PS3_RUMBLE=1 turns it on (cellPad.c rumble path to check).
 export PS3_RUMBLE=${PS3_RUMBLE:-0}
 export GCM_NO_TITLE_RECYCLE=${GCM_NO_TITLE_RECYCLE:-1}
+# (Dead Souls) a self-JUMP park waits for its patch as the hardware does (the SPU-built command
+# blocks of a cutscene load took longer than the 50 ms default; the resync dropped their fences).
+export GCM_PARK_GRACE_MS=${GCM_PARK_GRACE_MS:-600000}
+# (Dead Souls) crowds: the NV3089 blits copied every GPU render target back to guest memory, each
+# a synchronous GPU wait on the RSX thread (half its time where crowds dropped the game to 20 fps);
+# nothing visible needs them (user-checked 2026-11-25). PS3RECOMP_ENG_WRITEBACK=3 = the engine default.
+export PS3RECOMP_ENG_WRITEBACK=${PS3RECOMP_ENG_WRITEBACK:-0}
+# (Dead Souls) Vulkan command recording on a worker thread (vk_threaded_rec.h, ported to Linux
+# 2026-11-27): the driver's share of the RSX thread moves off it. Heavy map 53 -> 56.4 fps.
+export PS3RECOMP_VK_THREADED=${PS3RECOMP_VK_THREADED:-1}
+# (Dead Souls) the RSX on two threads (rsx_split.c, ported to Linux 2026-11-27): FIFO walk + dispatch on
+# one, the draw engine on another. Crowded fight 51.6 -> 54.9 fps; walker 30%, engine 40% of a core.
+# 2026-11-28: off by default at the user's request (PS3_RSX_SPLIT=1 ./run.sh turns it back on)
+export PS3_RSX_SPLIT=${PS3_RSX_SPLIT:-0}
+# (Dead Souls) which SPU last wrote a corrupt command-ring word, printed with "FIFO JUMP to unmapped IO" --
+# the FIFO-corruption hunt (2026-11-27). Off by default since the corruption was fixed (recycle park
+# rule): perf showed it at ~1.6% of the gs_task thread (a note and a clock read per SPU PUT). The engine
+# tests the variable's PRESENCE, so DS_FIFO_WRITERS=1 ./run.sh turns it back on.
+[ -n "${DS_FIFO_WRITERS:-}" ] && export DS_FIFO_WRITERS
+# (Dead Souls) the fragment-program memo sized for this game (engine default 8, tuned on inFAMOUS 2):
+# the heavy map binds well over 64 programs a frame; 8 -> 64 took its program lookups 4.3 -> 1.0 ms a frame
+export PS3RECOMP_ENG_FP_MEMO=${PS3RECOMP_ENG_FP_MEMO:-192}
+# (Dead Souls) the game's own MLAA (Edge Post, SPU image 6): with the write-back off the frame never
+# reaches guest memory, so the SPUs anti-aliased a stale image and the GPU never read the result
+# (checked 2026-11-27: its writes painted magenta never showed; frames bit-identical with it off).
+# Off by default -- the backend's SMAA (PS3RECOMP_AA=smaa) is the anti-aliasing on screen -- by
+# zeroing byte 0x22 of each Edge Post stage the task fetches (LS 0x3170, 0x40 bytes): the stages
+# then have no work, the job protocol is untouched. CPU in the menu 208% -> 145%, 5 min stable.
+# DS_GAME_MLAA=1 runs it again (for an A/B, or with PS3RECOMP_ENG_WRITEBACK=3).
+if [ "${DS_GAME_MLAA:-0}" != 1 ] && [ -z "${DS_TASK_POKE:-}" ]; then
+  export DS_TASK_POKE=6:3170:40:0x22=0x00
+  # and the RSX copies of the frame into and out of the MLAA buffer: 4 x 3 MB a frame for nothing
+  export DS_SKIP_MLAA_BLITS=${DS_SKIP_MLAA_BLITS:-1}
+fi
+# menus presented ~600 fps (nothing paces them): present at most 60 a second (the game runs at 30)
+# (Dead Souls, 2026-11-27) ONE 60 Hz clock: the flip completes when the frame is presented
+# (GCM_FLIP_IMMEDIATE=1) and the host frame cap is off -- the guest flip limiter (PS3_FLIP_LIMIT, one
+# flip per vblank) is the pace. With both clocks a frame a little over 16.7 ms waited for the next beat
+# (heavy map ~55 fps); with one: 60 locked there. GCM_FLIP_IMMEDIATE=0 PS3RECOMP_FPS_CAP=60 = before.
+export GCM_FLIP_IMMEDIATE=${GCM_FLIP_IMMEDIATE:-1}
+# the host cap only as a safety net above 60 (a screen the guest does not pace): it never holds a 60 fps frame
+export PS3RECOMP_FPS_CAP=${PS3RECOMP_FPS_CAP:-65}
+# (Dead Souls) the game's own pace: at most one flip per vblank (engine cellGcmSys.c PS3_FLIP_LIMIT,
+# what RPCS3's frame limiter does; without it light scenes ran up to 118 flips/s at 2x speed), and
+# the vblank at 60 Hz exactly (the default 16 ms tick is 62.5 Hz: everything 4% fast)
+export PS3_FLIP_LIMIT=${PS3_FLIP_LIMIT:-1} KZ_VBLANK_HZ=${KZ_VBLANK_HZ:-60}
 # Flip semaphore (label 0x30) freed and label 1 cleared at the vblank after the present (cellGcmSys.c
 # KZ_FLIPSEMA / KZ_VSYNC), as the display does: the title paces itself, no 50 ms give-up per frame.
 # (The menu blinking with them was the engine presenting "buffer 7": rsx_draw_engine.c sink_flip.)
@@ -75,8 +121,8 @@ export KZ_WATCHR_TRIGGER=${KZ_WATCHR_TRIGGER:-$W/kzwatchr_now}
 export KZ_STEP_TRIGGER=${KZ_STEP_TRIGGER:-$W/step_now} KZ_STEP_DIR=${KZ_STEP_DIR:-$W/step}
 # (diag) [kzshmap]: blits, depth targets and draws touching the shadow maps' memory
 # export KZ_SHMAP_LOG=1
-export PS3RECOMP_VK_WINDOW=1 PS3RECOMP_VK_GUEST_PROGRAMS=1
-export PS3RECOMP_SPIRV_CACHE=${PS3RECOMP_SPIRV_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/kenzan-lle/spirv}
+export PS3RECOMP_VK_WINDOW=${PS3RECOMP_VK_WINDOW:-1} PS3RECOMP_VK_GUEST_PROGRAMS=1   # PS3RECOMP_VK_WINDOW=0: no window (tests run in the background)
+export PS3RECOMP_SPIRV_CACHE=${PS3RECOMP_SPIRV_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/deadsouls-lle/spirv}
 mkdir -p "$PS3RECOMP_SPIRV_CACHE"
 [ -n "${KZ_TIMEOUT:-}" ] && export PS3_STDIO_UNBUFFERED=${PS3_STDIO_UNBUFFERED:-1}
 run() { if [ -n "${KZ_TIMEOUT:-}" ]; then timeout -s KILL "$KZ_TIMEOUT" "$BIN" "$EBOOT"; else "$BIN" "$EBOOT"; fi; }

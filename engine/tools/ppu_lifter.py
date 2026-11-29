@@ -1049,6 +1049,20 @@ def _fuse_cr(body_lines: list[str]) -> list[str]:
     return out
 
 
+# PPU_EXTRA_CODE=lo:hi (hex): a second executable window beside [code_lo, code_hi) -- RPCS3-patch
+# code caves placed past the title's data (tools/elf_add_cave_segment.py). Widening --code-end to
+# reach them instead would take the data in between for code (a source explosion).
+def _parse_extra_code():
+    v = os.environ.get("PPU_EXTRA_CODE", "")
+    if ":" not in v:
+        return None
+    a, b = v.split(":", 1)
+    return (int(a, 16), int(b, 16))
+_EXTRA_CODE = _parse_extra_code()
+
+def _in_extra_code(a):
+    return _EXTRA_CODE is not None and _EXTRA_CODE[0] <= a < _EXTRA_CODE[1]
+
 @dataclass
 class LiftedFunction:
     """A single lifted C function."""
@@ -4351,7 +4365,7 @@ class PPULifter:
         cont = func.fallthrough_to
         if not cont:
             return
-        if self.code_hi is not None and not (self.code_lo <= cont < self.code_hi):
+        if self.code_hi is not None and not (self.code_lo <= cont < self.code_hi) and not _in_extra_code(cont):
             return
         self.branch_targets.add(cont)
 
@@ -4615,7 +4629,7 @@ class PPULifter:
             return False
         if tgt in self.hle_stub_nids:
             return False
-        return not (self.code_lo <= tgt < self.code_hi)
+        return not (self.code_lo <= tgt < self.code_hi or _in_extra_code(tgt))
 
     def _drainless(self) -> set:
         """PPU_DRAIN_ELIDE=1: the functions after a direct call to which the trampoline
@@ -5964,8 +5978,8 @@ def main() -> None:
 
     if args.code_end is not None:
         before = len(func_bounds)
-        func_bounds = [(s, min(e, args.code_end)) for s, e in func_bounds
-                       if s < args.code_end]
+        func_bounds = [(s, e) if _in_extra_code(s) else (s, min(e, args.code_end))
+                       for s, e in func_bounds if s < args.code_end or _in_extra_code(s)]
         if before != len(func_bounds):
             print(f"  code-end 0x{args.code_end:08X}: dropped "
                   f"{before - len(func_bounds)} out-of-text functions")

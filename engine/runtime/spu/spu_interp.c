@@ -597,7 +597,14 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
          * un-lifted image (e.g. a title's raw SPU jobs) must never rejoin
          * another image's functions that happen to share an LS address. */
         /* ponytail: pc-only match; a recursive call through the same site would stop early -- compare r1 too if one shows up. */
-        if (ctx->image_id >= 0 && ((stop_lsa && ctx->pc == stop_lsa) || spu_lifted_lookup(ctx, ctx->pc))) {
+        /* (Dead Souls) look for a lift only where execution arrives by a branch: straight-line
+         * code continues the block it is in, and the lookup (resident slots, the content scan)
+         * cost more than the instruction on a job module the lift does not cover (dsjf: 5 SPUs
+         * at 100%, most samples in the lookup). PS3_SPU_REJOIN_SEQ=1: every step, as before. */
+        static _Atomic int s_rseq = -1;
+        if (s_rseq < 0) { const char* e = getenv("PS3_SPU_REJOIN_SEQ"); s_rseq = (e && e[0] == '1') ? 1 : 0; }
+        const int seq_step = !s_rseq && steps > 0 && ctx->pc == g_spu_interp_last_pc + 4u;
+        if (ctx->image_id >= 0 && ((stop_lsa && ctx->pc == stop_lsa) || (!seq_step && spu_lifted_lookup(ctx, ctx->pc)))) {
             { static _Atomic int s_rj = -1; if (s_rj < 0) { const char* e = getenv("SPU_REJOIN_DBG"); s_rj = e ? atoi(e) : 0; }
               if (s_rj > 0 && steps > 1000) { s_rj--; { const uint32_t s0 = start_lsa & 0x3FFF0;
                   fprintf(stderr, "[rejoin] img=%d ovl=%d pc=0x%05X after %llu steps (from 0x%05X) LS[from]=%08X %08X %08X %08X LS[4000]=%08X %08X %08X %08X\n",

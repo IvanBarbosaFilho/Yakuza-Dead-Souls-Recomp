@@ -11,6 +11,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#ifdef _WIN32
+#include <direct.h>     /* _mkdir: the system cache folder (cellSysCacheMount) */
+#else
+#include <sys/stat.h>   /* mkdir */
+#endif
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>   /* the host UI language */
 #endif
@@ -587,6 +592,23 @@ s32 cellSysCacheMount(char* param)
     memcpy(vm_base + ea + 0x20, s_cache_path, n);
     vm_base[ea + 0x20 + n] = '\0';
     s_cache_mounted = 1;
+
+    /* (Dead Souls) the folder the title writes into (its checkpoint backup): created under
+     * PS3_HDD1_ROOT, which /dev_hdd1 maps to (runtime/ppu/ppu_fs.cpp) */
+    { const char* h1 = getenv("PS3_HDD1_ROOT");
+      if (h1 && *h1) {
+          char host[1024];
+          snprintf(host, sizeof host, "%s/cache", h1);
+#ifdef _WIN32
+          _mkdir(host);
+          snprintf(host, sizeof host, "%s/cache/%s", h1, cache_id);
+          _mkdir(host);
+#else
+          mkdir(host, 0755);
+          snprintf(host, sizeof host, "%s/cache/%s", h1, cache_id);
+          mkdir(host, 0755);
+#endif
+      } }
 
     return CELL_OK;   /* CELL_SYSCACHE_RET_OK_CLEARED */
 }

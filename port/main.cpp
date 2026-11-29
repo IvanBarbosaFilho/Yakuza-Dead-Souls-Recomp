@@ -226,8 +226,12 @@ static void present_guest_frame(void)
 {
     infamous2_gclock_frame();
     const uint64_t ft_t0 = PS3_FT_ON() ? ps3_ft_now() : 0;
+    uint64_t ft_c0 = 0;   /* (Dead Souls) b = this thread's CPU us inside the present */
+    if (ft_t0) { struct timespec c; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c); ft_c0 = (uint64_t)c.tv_sec * 1000000ull + (uint64_t)c.tv_nsec / 1000u; }
     rsx_backend_present();
-    if (ft_t0) ps3_ft_span(PS3_FT_PRESENT, 0, 0, 0, ft_t0, ps3_ft_now());
+    if (ft_t0) { struct timespec c; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c);
+                 const uint64_t c1 = (uint64_t)c.tv_sec * 1000000ull + (uint64_t)c.tv_nsec / 1000u;
+                 ps3_ft_span(PS3_FT_PRESENT, 0, 0, (uint32_t)(c1 - ft_c0), ft_t0, ps3_ft_now()); }
 #if defined(__APPLE__)
     rsx_metal_backend_note_guest_frame();
 #endif
@@ -291,9 +295,15 @@ static DWORD WINAPI frame_clock(LPVOID)
     /* (Kenzan) KZ_VBLANK_HZ=<hz>: the vblank tick from a microsecond clock at that rate (the 120 FPS
      * patch wants 120 Hz; 8 ms steps would be 125 Hz and the game 4% fast). Unset: the 16 ms tick. */
     long long vb_period_us = 0, vb_next_us = 0;
-    { const char* e = getenv("KZ_VBLANK_HZ"); const int hz = e ? atoi(e) : 0;
-      if (hz >= 30 && hz <= 480) { vb_period_us = (1000000LL + hz / 2) / hz;
-          fprintf(stderr, "[frameclock] vblank at %d Hz (%lld us)\n", hz, vb_period_us); } }
+    /* (Dead Souls) 60 Hz when the variable is missing or invalid: the 16 ms tick (62.5 Hz) made the
+     * game 4% fast, and the flip limit (PS3_FLIP_LIMIT) paces the 60 FPS patch by this clock.
+     * KZ_VBLANK_HZ=16ms: the old tick. */
+    { const char* e = getenv("KZ_VBLANK_HZ"); int hz = e ? atoi(e) : 0;
+      const int old_tick = e && !strcmp(e, "16ms");
+      if (!old_tick && !(hz >= 30 && hz <= 480)) hz = 60;
+      if (!old_tick) { vb_period_us = (1000000LL + hz / 2) / hz;
+          fprintf(stderr, "[frameclock] vblank at %d Hz (%lld us)%s\n", hz, vb_period_us,
+                  e && atoi(e) != hz ? " (KZ_VBLANK_HZ ignored)" : ""); } }
     struct timespec vb_ts;
 
     for (;;) {

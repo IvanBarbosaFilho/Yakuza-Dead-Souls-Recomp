@@ -1,0 +1,207 @@
+# Dynamic map: 1795827500.gst (3.05 s traced, SPUs {4: 1768404})
+
+## Operations per second
+
+- DMA: 55,771/s
+- channel reads: 14,663/s
+- channel counts: 5,256/s
+- channel writes: 371,962/s
+- atomics: 6,689/s
+- indirect branches: 125,441/s
+- stops: 0/s
+
+## DMA
+
+- GET 3.24 MB/s, PUT 7.17 MB/s
+
+| dir | command | size | per s |
+|---|---|---|---|
+| PUT | PUT | 8 | 13,880 |
+| PUT | PUT | 4 | 9,034 |
+| GET | GET | 48 | 4,559 |
+| GET | GET | 128 | 3,609 |
+| PUT | PUT | 48 | 3,322 |
+| PUT | PUT | 128 | 2,954 |
+| PUT | PUTR | 8 | 2,533 |
+| GET | GET | 16 | 2,136 |
+| PUT | PUT | 112 | 1,490 |
+| PUT | PUTR | 4 | 1,443 |
+| PUT | PUT | 32 | 1,298 |
+| PUT | PUT | 144 | 1,213 |
+| PUT | PUT | 96 | 895 |
+| PUT | PUT | 80 | 628 |
+| GET | GET | 96 | 492 |
+| PUT | PUT | 16 | 440 |
+| PUT | PUT | 1760 | 387 |
+| GET | GET | 32 | 376 |
+| GET | GET | 64 | 362 |
+| PUT | PUT | 1664 | 308 |
+| PUT | PUT | 1072 | 272 |
+| PUT | PUT | 64 | 170 |
+| GET | GET | 368 | 155 |
+| PUT | PUT | 2208 | 153 |
+| GET | GET | 1824 | 139 |
+
+### GET sources (64 KB regions of main memory, by bytes)
+
+- 0x41810000: 369 KB/s
+- 0x417E0000: 196 KB/s
+- 0x417C0000: 191 KB/s
+- 0x41820000: 168 KB/s
+- 0x41800000: 161 KB/s
+- 0x41830000: 143 KB/s
+- 0x417F0000: 130 KB/s
+- 0x41850000: 95 KB/s
+- 0x61740000: 94 KB/s
+- 0x418D0000: 86 KB/s
+- 0x42C70000: 73 KB/s
+- 0x41840000: 72 KB/s
+- 0x42C50000: 72 KB/s
+- 0x41A70000: 59 KB/s
+- 0x43140000: 58 KB/s
+
+### PUT destinations: RSX command blocks
+
+- 0x406D0000: 54 KB/s
+- 0x405C0000: 51 KB/s
+- 0x40800000: 50 KB/s
+- 0x408F0000: 50 KB/s
+- 0x405D0000: 50 KB/s
+- 0x405B0000: 50 KB/s
+- 0x407F0000: 50 KB/s
+- 0x40830000: 50 KB/s
+- 0x405E0000: 49 KB/s
+- 0x40820000: 49 KB/s
+- 0x40810000: 49 KB/s
+- 0x407E0000: 49 KB/s
+- 0x405F0000: 48 KB/s
+- 0x40690000: 48 KB/s
+- 0x408D0000: 48 KB/s
+
+### PUT destinations: data (vertices, constants, other)
+
+- 0x42170000: 21 KB/s
+- 0x42180000: 21 KB/s
+- 0x42190000: 21 KB/s
+- 0x421A0000: 21 KB/s
+- 0x421B0000: 21 KB/s
+- 0x421C0000: 21 KB/s
+- 0x421D0000: 21 KB/s
+- 0x421E0000: 21 KB/s
+- 0x421F0000: 21 KB/s
+- 0x42000000: 21 KB/s
+- 0x42010000: 21 KB/s
+- 0x42020000: 21 KB/s
+- 0x42030000: 21 KB/s
+- 0x42040000: 21 KB/s
+- 0x42050000: 21 KB/s
+
+### Local-store buffers (256-byte blocks): GET targets / PUT sources
+
+- GET -> 0x39B00x2495, 0x3CB00x2465, 0x38B00x2368, 0x3AB00x2337, 0x3C300x2310, 0x3DB00x2207, 0x3B300x2131, 0x3D300x2109, 0x3BB00x2036, 0x39300x1983, 0x3E300x1974, 0x3A300x1873
+- PUT <- 0x39B00x4667, 0x38B00x4493, 0x3AB00x4392, 0x3DB00x4126, 0x3D300x4112, 0x3CB00x4109, 0x3B300x3965, 0x3C300x3941, 0x3BB00x3733, 0x3E300x3646, 0x39300x3645, 0x3A300x3486
+
+## RSX commands in the PUT data (1,136,087 words/s; 0 words that are no header)
+
+| method | name | headers/s | data words/s |
+|---|---|---|---|
+| 0x0B80 | SET_TRANSFORM_PROGRAM | 28,933 | 899,078 |
+| 0x1714 | 0x1714 | 8,315 | 8,315 |
+| 0x1EFC | SET_TRANSFORM_CONSTANT_LOAD | 7,387 | 51,440 |
+| 0x1740 | SET_VERTEX_DATA_ARRAY_FORMAT | 3,595 | 3,595 |
+| 0x1680 | SET_VERTEX_DATA_ARRAY_OFFSET | 3,595 | 3,595 |
+| 0x08E4 | SET_SHADER_PROGRAM | 3,089 | 3,089 |
+| 0x1760 | VERTEX_DATA_ARRAY_FORMAT | 2,916 | 2,916 |
+| 0x1710 | 0x1710 | 2,772 | 2,772 |
+| 0x16A0 | VERTEX_DATA_ARRAY_OFFSET | 2,503 | 2,503 |
+| 0x0000 | JUMP/CALL/RET | 2,444 | 6,043 |
+| 0x1E9C | SET_TRANSFORM_PROGRAM_LOAD | 2,192 | 4,385 |
+| 0x1FF0 | SET_VERTEX_ATTRIB_INPUT_MASK | 2,192 | 2,192 |
+| 0x1EF8 | TRANSFORM_PROGRAM_LOAD | 2,192 | 2,192 |
+| 0x1748 | VERTEX_DATA_ARRAY_FORMAT | 2,109 | 2,109 |
+| 0x1688 | VERTEX_DATA_ARRAY_OFFSET | 2,043 | 2,043 |
+| 0x174C | VERTEX_DATA_ARRAY_FORMAT | 1,820 | 1,820 |
+| 0x168C | VERTEX_DATA_ARRAY_OFFSET | 1,792 | 1,792 |
+| 0x1754 | VERTEX_DATA_ARRAY_FORMAT | 1,790 | 1,790 |
+| 0x177C | VERTEX_DATA_ARRAY_FORMAT | 1,514 | 1,514 |
+| 0x16BC | VERTEX_DATA_ARRAY_OFFSET | 1,446 | 1,446 |
+| 0x1694 | VERTEX_DATA_ARRAY_OFFSET | 1,343 | 1,343 |
+| 0x1744 | VERTEX_DATA_ARRAY_FORMAT | 777 | 777 |
+| 0x1684 | VERTEX_DATA_ARRAY_OFFSET | 747 | 747 |
+| 0x175C | VERTEX_DATA_ARRAY_FORMAT | 667 | 667 |
+| 0x169C | VERTEX_DATA_ARRAY_OFFSET | 642 | 642 |
+| 0x176C | VERTEX_DATA_ARRAY_FORMAT | 639 | 639 |
+| 0x1764 | VERTEX_DATA_ARRAY_FORMAT | 606 | 606 |
+| 0x16AC | VERTEX_DATA_ARRAY_OFFSET | 538 | 538 |
+| 0x16A4 | VERTEX_DATA_ARRAY_OFFSET | 497 | 497 |
+| 0x1768 | VERTEX_DATA_ARRAY_FORMAT | 314 | 314 |
+
+## Generators (indirect-branch targets) and what each one moves
+
+| generator | calls/s | GET/s | GET KB/s | PUT/s | PUT KB/s | DMA <= 16 B /s | command words/s | top methods |
+|---|---|---|---|---|---|---|---|---|
+| 0x0A30C | 25,316 | 7,195 | 631 | 21,715 | 916 | 15,680 | 100,032 | 0x1714 8,315, VERTEX_DATA_ARRAY_OFFSET 4,336, SET_VERTEX_DATA_ARRAY_FORMAT 3,595, SET_VERTEX_DATA_ARRAY_OFFSET 3,595 |
+| 0x08A1C | 18,032 | 13 | 14 | 13,262 | 4,305 | 7,101 | 1,012,185 | SET_TRANSFORM_PROGRAM 28,933, SET_TRANSFORM_CONSTANT_LOAD 6,527, SET_TRANSFORM_PROGRAM_LOAD 2,192, SET_VERTEX_ATTRIB_INPUT_MASK 2,192 |
+| 0x0711C | 17,407 | 733 | 153 | 3,013 | 32 | 3,008 | 4,833 | SET_SHADER_PROGRAM 2,417, JUMP/CALL/RET 445 |
+| 0x03B40 | 15,582 | 1,218 | 2,265 | 1,509 | 1,629 | 748 | 7,036 | SET_SHADER_PROGRAM 620, JUMP/CALL/RET 184, 0x0000 11 |
+| 0x06D80 | 17,407 | 0 | 0 | 0 | 0 | 0 | 0 |  |
+| 0x0A000 | 13,238 | 0 | 0 | 219 | 3 | 152 | 440 | JUMP/CALL/RET 92, SET_TRANSFORM_CONSTANT_LOAD 50 |
+| 0x06C94 | 4,271 | 3,941 | 160 | 2,815 | 151 | 2,716 | 11,423 | SET_TRANSFORM_CONSTANT_LOAD 528, JUMP/CALL/RET 413, 0x0E20 1, 0x00E4 1 |
+| 0x080D0 | 6,219 | 0 | 0 | 0 | 0 | 0 | 0 |  |
+| 0x06A30 | 4,271 | 0 | 0 | 0 | 0 | 0 | 0 |  |
+| 0x03EA8 | 3,181 | 13 | 17 | 88 | 126 | 40 | 55 | SET_SHADER_PROGRAM 28, JUMP/CALL/RET 13 |
+| 0x0911C | 348 | 3 | 0 | 30 | 3 | 18 | 71 | SET_TRANSFORM_CONSTANT_LOAD 3 |
+| 0x09D94 | 165 | 0 | 0 | 3 | 1 | 2 | 3 | SET_SHADER_PROGRAM 2 |
+| 0x07C00 | 5 | 0 | 0 | 0 | 0 | 0 | 0 |  |
+| ? | 0 | 0 | 0 | 1 | 0 | 1 | 8 | VERTEX_DATA_ARRAY_OFFSET 1, SET_VERTEX_DATA_ARRAY_FORMAT 0, SET_VERTEX_DATA_ARRAY_OFFSET 0, VERTEX_DATA_ARRAY_FORMAT 0 |
+
+## Indirect branches
+
+- entries into the image from outside (task starts/resumes): 
+- branches leaving the image (yields, kernel calls): 
+
+| from (function of the link) | to | per s |
+|---|---|---|
+| 0x04F00+0x5C | 0x06D80+0x368 | 17,407 |
+| 0x03BF0+0x40 | 0x03B40+0xA8 | 15,582 |
+| 0x04F00+0x5C | 0x0A000+0x2C0 | 13,092 |
+| 0x04F00+0x5C | 0x0A30C+0x854 | 10,784 |
+| 0x04F00+0x5C | 0x08A1C+0x3F4 | 9,463 |
+| 0x04F00+0x5C | 0x080D0+0x900 | 6,203 |
+| 0x04F00+0x5C | 0x0711C+0x40 | 4,893 |
+| 0x04F00+0x5C | 0x0A30C+0x248 | 4,301 |
+| 0x04F00+0x5C | 0x0A30C+0x7B4 | 4,301 |
+| 0x04F00+0x5C | 0x0A30C+0x14 | 4,300 |
+| 0x04F00+0x5C | 0x06A30+0x228 | 4,271 |
+| 0x04F00+0x5C | 0x0711C+0x4C | 3,353 |
+| 0x03BF0+0x40 | 0x03EA8+0xB0 | 3,181 |
+| 0x04F00+0x5C | 0x0711C+0x88 | 2,504 |
+| 0x04F00+0x5C | 0x0711C+0x7C | 2,504 |
+| 0x04F00+0x5C | 0x08A1C+0x10C | 2,193 |
+| 0x04F00+0x5C | 0x08A1C+0x14 | 2,192 |
+| 0x04F00+0x5C | 0x08A1C+0x1E4 | 2,090 |
+| 0x04F00+0x5C | 0x08A1C+0x60 | 1,818 |
+| 0x04F00+0x5C | 0x0A30C+0xD7C | 1,440 |
+| 0x04F00+0x5C | 0x0711C+0x64 | 1,391 |
+| 0x04F00+0x5C | 0x0711C+0x70 | 1,353 |
+| 0x04F00+0x5C | 0x06C94+0x20 | 1,068 |
+| 0x04F00+0x5C | 0x06C94+0x2C | 1,068 |
+| 0x04F00+0x5C | 0x06C94+0x38 | 1,068 |
+| 0x04F00+0x5C | 0x06C94+0x14 | 1,067 |
+| 0x04F00+0x5C | 0x0711C+0x58 | 677 |
+| 0x04F00+0x5C | 0x0711C+0x24 | 365 |
+| 0x04F00+0x5C | 0x0711C+0x34 | 365 |
+| 0x04F00+0x5C | 0x0911C+0xC2C | 311 |
+
+## Channels
+
+- writes: MFC_LSA 58,858/s, MFC_EAH 58,858/s, MFC_EAL 58,858/s, MFC_Size 58,858/s, MFC_TagID 58,858/s, MFC_Cmd 58,858/s, MFC_WrTagMask 9,408/s, MFC_WrTagUpdate 9,408/s
+- reads: rdch MFC_RdTagStat 9,408/s, rchcnt MFC_RdAtomicStat 5,256/s, rdch MFC_RdAtomicStat 5,256/s
+  - rdch MFC_RdTagStat: values 0x7x6104, 0xFx5889, 0x3x3510, 0xBx1428, 0x1x1195, 0xDx1108
+  - rchcnt MFC_RdAtomicStat: values 0x1x16030
+  - rdch MFC_RdAtomicStat: values 0x4x16030
+
+## Atomics
+
+- GETLLAR 5,256/s, GETL 1,433/s
+- lines: 0x42134280 255/s, 0x00038800 223/s, 0x420A0100 128/s, 0x00038880 122/s, 0x0003C400 110/s, 0x0003AC00 106/s, 0x0003CC00 102/s, 0x00039C00 101/s

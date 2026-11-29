@@ -397,6 +397,12 @@ void spu_lockline_unlock(void) { spu_lockline_unlock_mask(~0ull); }
 #define SPU_COH_BITMAP_SZ   (SPU_COH_LINES / 8)                 /* 4 MiB */
 
 static unsigned char s_coh_bitmap[SPU_COH_BITMAP_SZ];
+/* (Dead Souls) PS3_SPU_COH_SPLIT (default 1; =0 off): lines an SPU has ever reserved (GETLLAR), apart from
+ * s_coh_bitmap which PPU lwarx marks too. A PPU store to a line only PPU threads reserve (the game's
+ * lwmutex owner words, ~62% of the heavy map's ~385k notifies a second) still breaks the other PPU
+ * threads' reservations, but skips the SPU notify. Bits are only ever set (a superset). */
+static unsigned char s_coh_spu_bitmap[SPU_COH_BITMAP_SZ];
+static int s_coh_split = -1;
 
 /* Zero until the first GETLLAR anywhere. Keeps the PPU fast path off the
  * bitmap entirely for a title that runs no SPU code, and keeps every existing
@@ -725,6 +731,13 @@ void spu_coh_ppu_thread_exit(void)
 
 void spu_coh_reserve(spu_context* ctx, uint32_t ea)
 {
+    {   /* the SPU's mark first, sequentially consistent: a PPU store either is seen by this
+         * GETLLAR's read or sees the mark after its own barrier (ppu_resv_clear) */
+        const uint32_t ln = ea >> SPU_COH_LINE_SHIFT;
+        const unsigned char b = (unsigned char)(1u << (ln & 7));
+        if (!(__atomic_load_n(&s_coh_spu_bitmap[ln >> 3], __ATOMIC_ACQUIRE) & b))
+            __atomic_fetch_or(&s_coh_spu_bitmap[ln >> 3], b, __ATOMIC_SEQ_CST);
+    }
     coh_mark_line(ea);
 
     if (!ctx) return;
@@ -857,7 +870,8 @@ void spu_coh_notify_write_except(uint32_t ea, const void* self)
         if (!c || (const void*)c == self) continue;
         if (spu_resv_break(c, line)) {
             spu_ev_raise(c, SPU_EVENT_LR);
-            __atomic_fetch_add(&g_spu_lr_raise, 1ul, __ATOMIC_RELAXED);   /* raised under different stripes */
+            /* (2026-11-26) g_spu_lr_raise no longer counted: nobody reads it, and the one global atomic
+             * line every reservation break added to bounced between the cores */
             coh_wake(c);
         }
     }
@@ -871,17 +885,255 @@ void spu_coh_notify_write(uint32_t ea)
     notify_spus(ea & ~127u);
 }
 
-/* A store by the current PPU thread: its own reservation survives it. */
+/* (Dead Souls) the split's counts, per thread, summed into the log once a minute: stores that skipped
+ * the SPU notify (a line no SPU ever reserved) and stores that notified. */
+static unsigned long s_split_skip_tot, s_split_ntf_tot;
+static _Thread_local unsigned long t_split_skip, t_split_ntf;
+static void split_count(int skipped)
+{
+    if (skipped) t_split_skip++; else t_split_ntf++;
+    if (((t_split_skip + t_split_ntf) & 0xFFFFu) == 0) {          /* flush the thread's counts every 64k */
+        __atomic_add_fetch(&s_split_skip_tot, t_split_skip, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&s_split_ntf_tot, t_split_ntf, __ATOMIC_RELAXED);
+        t_split_skip = t_split_ntf = 0;
+        static long long s_last;
+#ifdef _WIN32
+        const long long now = (long long)(GetTickCount64() / 1000);
+#else
+        struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+        const long long now = (long long)ts.tv_sec;
+#endif
+        long long last = __atomic_load_n(&s_last, __ATOMIC_RELAXED);
+        if (now - last >= 60 && __atomic_compare_exchange_n(&s_last, &last, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            const unsigned long sk = __atomic_exchange_n(&s_split_skip_tot, 0ul, __ATOMIC_RELAXED);
+            const unsigned long nt = __atomic_exchange_n(&s_split_ntf_tot, 0ul, __ATOMIC_RELAXED);
+            if (last) fprintf(stderr, "[coh-split] %lld s: %lu PPU stores skipped the SPU notify (no SPU ever reserved the line), %lu notified (%.0f%% saved)\n",
+                              now - last, sk, nt, 100.0 * sk / (double)(sk + nt + 1));
+        }
+    }
+}
+
+/* A store by the current PPU thread: its own reservation survives it.
+ * (Dead Souls, 2026-11-27) PS3_SPU_COH_SPLIT: was made default ON, then OFF again (=1 on): the first session
+ * with it on had ~10 s stops with SPURS kernels waiting on 0x40297C80's lost-reservation event. It was turned off with
+ * the reservation mirror after the 104 s freeze, but it is sound on its own: GETLLAR sets the line's
+ * s_coh_spu_bitmap bit with a seq_cst RMW BEFORE it reads the line, and this store tests the bit
+ * after ppu_resv_clear's seq_cst fence, so either this test sees the bit (and notifies) or the
+ * GETLLAR's read sees this store -- and a read overlapping the store, which holds the line's stripe,
+ * fails spu_lockline_read_valid and reads again. The mirror (PS3_SPU_RESV_MIRROR) stays OFF. */
 void spu_coh_notify_write_from_ppu(uint32_t ea)
 {
-    ppu_resv_clear(ea & ~127u, t_ppu_slot);
+    ppu_resv_clear(ea & ~127u, t_ppu_slot);          /* its seq_cst fence orders the test below */
+    if (__builtin_expect(s_coh_split < 0, 0)) {
+        const char* e = getenv("PS3_SPU_COH_SPLIT"); s_coh_split = (e && *e == '1');   /* back to OFF: 10 s SPURS stalls in the first session with it on (2026-11-27) */
+        fprintf(stderr, "[coh-split] %s (PS3_SPU_COH_SPLIT)\n", s_coh_split ? "on: PPU stores to lines no SPU ever reserved skip the SPU notify" : "off");
+    }
+    if (s_coh_split) {
+        const uint32_t ln = ea >> SPU_COH_LINE_SHIFT;
+        if (!((__atomic_load_n(&s_coh_spu_bitmap[ln >> 3], __ATOMIC_ACQUIRE) >> (ln & 7)) & 1u)) {   /* no SPU ever */
+            /* DS_SPLIT_CHECK=1: before skipping, look whether some SPU does hold a reservation on the
+             * line after all -- the split's 10 s SPURS stops say one can. Such a skip is logged (the
+             * first 40, with what the context and both bitmaps say) and the notify sent anyway, so
+             * the check never stalls the game: it only tells where the split is wrong. */
+            static int s_chk = -1;
+            if (__builtin_expect(s_chk < 0, 0)) { const char* e = getenv("DS_SPLIT_CHECK"); s_chk = (e && *e == '1');
+                if (s_chk) fprintf(stderr, "[coh-split] check on (DS_SPLIT_CHECK): a skip a reservation contradicts is logged and notified\n"); }
+            int held = 0;
+            if (s_chk) {
+                const uint32_t line = ea & ~127u;
+                const int hi = COH_CTX_HI();
+                for (int i = 0; i < hi; i++) {
+                    spu_context* c = __atomic_load_n(&s_coh_ctxs[i], __ATOMIC_ACQUIRE);
+                    if (!c) continue;
+                    const uint64_t v = SPU_RESV_LOAD(c);
+                    if ((v >> 32) && ((uint32_t)v & ~127u) == line) {
+                        held = 1;
+                        static int s_n;
+                        if (PS3_LOG_FIRST(s_n, 40))
+                            fprintf(stderr, "[coh-split] WRONG SKIP #%d: PPU store 0x%08X, line held by spu ctx %d (img %d, spu %X, pc 0x%05X) resv 0x%016llX; spu-bit %u, coh-bit %u\n",
+                                    s_n, ea, i, c->image_id, c->spu_id, (unsigned)(c->pc & SPU_LS_MASK), (unsigned long long)v,
+                                    (unsigned)((s_coh_spu_bitmap[ln >> 3] >> (ln & 7)) & 1u), (unsigned)((s_coh_bitmap[ln >> 3] >> (ln & 7)) & 1u));
+                    }
+                }
+            }
+            if (!held) { split_count(1); return; }
+        }
+        split_count(0);
+    }
     notify_spus(ea & ~127u);
+}
+
+/* (Dead Souls) DS_SPURS_STAT=1: the SPURS profiler (phase 1 of the SPURS HLE). A host thread samples
+ * every registered SPU context ~1000 times a second and files the sample under the image whose code
+ * holds its pc (a resident code slot -- kernel 101, policy modules 102..104, a task, a job -- or the
+ * context's own image); every 10 s: each image's share, the hottest (image, pc) pairs, and the lines
+ * the PPU's stores notified most (the SPURS control lines the HLE would take over). */
+#ifndef _WIN32
+#include <pthread.h>
+#include <time.h>
+#include <unistd.h>
+static int s_sst_on = -1;
+static unsigned long s_sst_img[512];
+enum { SST_PC = 2048, SST_LN = 512 };
+static struct { uint32_t key; unsigned long n; } s_sst_pc[SST_PC], s_sst_ln[SST_LN], s_sst_rl[SST_LN];
+static unsigned long s_sst_samples, s_sst_notifies, s_sst_parked;
+/* every 128-byte line of the 4 GB space an SPU has ever reserved (GETLLAR), one bit each (4 MB, lazily
+ * touched): splits ALL the PPU's notifies -- not only the 8 hottest lines -- into lines some SPU
+ * waits on and lines only the PPU uses (lwmutex, game data: what an lwmutex HLE would take away) */
+static uint8_t s_sst_ever[1u << 22];
+static unsigned long s_sst_n_spu, s_sst_n_ppu;
+static void sst_bump(void* tab, unsigned cap, uint32_t key)
+{
+    struct { uint32_t key; unsigned long n; }* t = tab;
+    for (unsigned i = (key * 2654435761u) & (cap - 1), k = 0; k < 16; i = (i + 1) & (cap - 1), k++) {
+        if (t[i].key == key) { __atomic_add_fetch(&t[i].n, 1ul, __ATOMIC_RELAXED); return; }
+        if (!t[i].key) {
+            uint32_t z = 0;
+            if (__atomic_compare_exchange_n(&t[i].key, &z, key, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED) || t[i].key == key) {
+                __atomic_add_fetch(&t[i].n, 1ul, __ATOMIC_RELAXED); return; }
+        }
+    }
+}
+static int sst_image_of(const spu_context* c, uint32_t pc)
+{
+    for (unsigned k = 0; k < SPU_RESIDENT_CODE_SLOTS; k++) {
+        const int id = c->resident_code[k].image_id;
+        if (id && pc >= c->resident_code[k].lsa && pc < c->resident_code[k].lsa + c->resident_code[k].size) return id;
+    }
+    return c->image_id;
+}
+static void sst_print(void)
+{
+    unsigned long tot = s_sst_samples; if (!tot) return;
+    fprintf(stderr, "[spurs-stat] %lu running samples (+%lu asleep in a wait = %.0f%% of SPU time); running, by image:",
+            tot, s_sst_parked, 100.0 * s_sst_parked / (double)(tot + s_sst_parked));
+    for (int i = 0; i < 512; i++) if (s_sst_img[i] * 200 >= tot) fprintf(stderr, " %d=%.1f%%", i, 100.0 * s_sst_img[i] / tot);
+    fprintf(stderr, "\n[spurs-stat] hottest (image:pc):");
+    for (int r = 0; r < 12; r++) {
+        int best = -1; for (int i = 0; i < SST_PC; i++) if (s_sst_pc[i].n && (best < 0 || s_sst_pc[i].n > s_sst_pc[best].n)) best = i;
+        if (best < 0) break;
+        fprintf(stderr, " %u:%05X=%.1f%%", s_sst_pc[best].key >> 20, (s_sst_pc[best].key & 0xFFFFF) << 2, 100.0 * s_sst_pc[best].n / tot);
+        s_sst_pc[best].n = 0;
+    }
+    fprintf(stderr, "\n[spurs-stat] notify split: %lu on lines an SPU has reserved, %lu (%.0f%%) on lines no SPU ever reserved",
+            s_sst_n_spu, s_sst_n_ppu, 100.0 * s_sst_n_ppu / (double)(s_sst_n_spu + s_sst_n_ppu + 1));
+    s_sst_n_spu = s_sst_n_ppu = 0;
+    fprintf(stderr, "\n[spurs-stat] %lu PPU notifies; lines:", s_sst_notifies);
+    for (int r = 0; r < 8; r++) {
+        int best = -1; for (int i = 0; i < SST_LN; i++) if (s_sst_ln[i].n && (best < 0 || s_sst_ln[i].n > s_sst_ln[best].n)) best = i;
+        if (best < 0) break;
+        unsigned long r = 0;   /* SPU reservations of that line in the same 10 s */
+        for (unsigned j = (s_sst_ln[best].key * 2654435761u) & (SST_LN - 1), q = 0; q < 16; j = (j + 1) & (SST_LN - 1), q++)
+            if (s_sst_rl[j].key == s_sst_ln[best].key) { r = s_sst_rl[j].n; break; }
+        fprintf(stderr, " %08X=%lu(spu-resv %lu)", s_sst_ln[best].key, s_sst_ln[best].n, r);
+        s_sst_ln[best].n = 0;
+    }
+    fprintf(stderr, "\n");
+    memset(s_sst_img, 0, sizeof s_sst_img); memset(s_sst_pc, 0, sizeof s_sst_pc); memset(s_sst_ln, 0, sizeof s_sst_ln);
+    memset(s_sst_rl, 0, sizeof s_sst_rl);
+    s_sst_samples = s_sst_notifies = s_sst_parked = 0;
+}
+static void* sst_thread(void* arg)
+{
+    (void)arg;
+    unsigned ticks = 0;
+    for (;;) {
+        struct timespec ts = { 0, 1000000 }; nanosleep(&ts, NULL);
+        const int hi = COH_CTX_HI();
+        for (int i = 0; i < hi; i++) {
+            const spu_context* c = __atomic_load_n(&s_coh_ctxs[i], __ATOMIC_ACQUIRE);
+            if (!c) continue;
+            if (__atomic_load_n(&c->coh_parked, __ATOMIC_RELAXED)) { s_sst_parked++; continue; }   /* asleep in a wait */
+            const uint32_t pc = (uint32_t)c->pc & SPU_LS_MASK;
+            const int img = sst_image_of(c, pc) & 511;
+            s_sst_img[img]++; s_sst_samples++;
+            sst_bump(s_sst_pc, SST_PC, ((uint32_t)img << 20) | (pc >> 2));
+        }
+        if (++ticks % 10000 == 0) sst_print();
+    }
+    return NULL;
+}
+static inline int sst_on(void)
+{
+    if (__builtin_expect(s_sst_on < 0, 0)) {
+        const char* e = getenv("DS_SPURS_STAT"); int on = e && *e == '1', un = -1;
+        if (__atomic_compare_exchange_n(&s_sst_on, &un, on, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) && on) {
+            pthread_t t; pthread_create(&t, NULL, sst_thread, NULL); pthread_detach(t);
+            fprintf(stderr, "[spurs-stat] SPURS profiler on (DS_SPURS_STAT)\n");
+        }
+    }
+    return s_sst_on;
+}
+#else
+static inline int sst_on(void) { return 0; }
+static void sst_bump(void* t, unsigned c, uint32_t k) { (void)t; (void)c; (void)k; }
+static unsigned long s_sst_notifies; enum { SST_LN = 1 }; static struct { uint32_t key; unsigned long n; } s_sst_ln[1];
+static uint8_t s_sst_ever[1]; static unsigned long s_sst_n_spu, s_sst_n_ppu;
+#endif
+
+/* (Dead Souls) PS3_SPU_RESV_MIRROR (default 1): every registered context's reservation word, copied
+ * into one packed array (s_coh_ctxs order) at the moment the reservation is published (GETLLAR,
+ * spu_coh_resv_mirror_set, before its word). A PPU store's notify used to load each context's own
+ * resv_word -- one cache line per SPU, each written by its SPU all the time: ~24% of the main thread in
+ * the heavy map. Now it reads the packed copies and visits only a context whose copy names this line.
+ * A copy is only ever a superset: drops and breaks leave it stale-valid (one extra exact check), and a
+ * context without a slot turns the mirror off for good (the full scan, as before). */
+static uint64_t s_resv_mirror[SPU_COH_MAX_CTX] __attribute__((aligned(64)));
+static int s_mirror_on = -1;          /* -1 unread, 0 off, 1 on */
+static _Thread_local spu_context* t_mirror_ctx;
+static _Thread_local int t_mirror_slot = -1;
+static inline int resv_mirror_on(void)
+{
+    int v = __atomic_load_n(&s_mirror_on, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0)) {
+        const char* e = getenv("PS3_SPU_RESV_MIRROR");
+        int want = (e && *e == '1'), unread = -1;   /* default OFF (2026-11-27): a lost-wakeup freeze followed it */
+        __atomic_compare_exchange_n(&s_mirror_on, &unread, want, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        v = __atomic_load_n(&s_mirror_on, __ATOMIC_ACQUIRE);
+    }
+    return v;
+}
+void spu_coh_resv_mirror_set(spu_context* c, uint64_t word)
+{
+#ifndef _WIN32
+    if (__builtin_expect(s_sst_on > 0, 0)) {
+        sst_bump(s_sst_rl, SST_LN, (uint32_t)word & ~127u);
+        const uint32_t ln = (uint32_t)word >> 7;
+        if (!(s_sst_ever[ln >> 3] & (1u << (ln & 7)))) __atomic_or_fetch(&s_sst_ever[ln >> 3], (uint8_t)(1u << (ln & 7)), __ATOMIC_RELAXED);
+    }
+#endif
+    if (!resv_mirror_on()) return;
+    int slot = (t_mirror_ctx == c) ? t_mirror_slot : -1;
+    if (slot < 0 || __atomic_load_n(&s_coh_ctxs[slot], __ATOMIC_RELAXED) != c) {
+        slot = -1;
+        const int hi = COH_CTX_HI();
+        for (int i = 0; i < hi; i++)
+            if (__atomic_load_n(&s_coh_ctxs[i], __ATOMIC_ACQUIRE) == c) { slot = i; break; }
+        if (slot < 0) {   /* not registered: the notifiers cannot rely on the copies any more */
+            __atomic_store_n(&s_mirror_on, 0, __ATOMIC_SEQ_CST);
+            static int said; if (!said++) fprintf(stderr, "[spu-coh] reservation mirror off: a context without a slot\n");
+            return;
+        }
+        t_mirror_ctx = c; t_mirror_slot = slot;
+    }
+    if (__atomic_load_n(&s_resv_mirror[slot], __ATOMIC_RELAXED) != word)   /* same line again: no store */
+        __atomic_store_n(&s_resv_mirror[slot], word, __ATOMIC_SEQ_CST);
 }
 
 static void notify_spus(uint32_t line)
 {
+    if (__builtin_expect(sst_on() > 0, 0)) {
+        s_sst_notifies++; sst_bump(s_sst_ln, SST_LN, line);
+        const uint32_t ln = line >> 7;
+        if (s_sst_ever[ln >> 3] & (1u << (ln & 7))) s_sst_n_spu++; else s_sst_n_ppu++;
+    }
     const int hi = COH_CTX_HI();
+    const int mir = resv_mirror_on();
     for (int i = 0; i < hi; i++) {
+        if (mir) {
+            const uint64_t m = __atomic_load_n(&s_resv_mirror[i], __ATOMIC_ACQUIRE);
+            if (!(m >> 32) || ((uint32_t)m & ~127u) != line) continue;
+        }
         spu_context* c = __atomic_load_n(&s_coh_ctxs[i], __ATOMIC_ACQUIRE);
         if (!c) continue;
         if (spu_resv_break(c, line)) {        /* lost: PUTLLC must fail */
@@ -895,7 +1147,8 @@ static void notify_spus(uint32_t line)
                   if ((__atomic_add_fetch(&n, 1ull, __ATOMIC_RELAXED) % 200000) == 1)
                       fprintf(stderr, "[resv-lost] %llu: line 0x%08X taken from img=%d ctx=%p\n",
                               n, line, c->image_id, (void*)c); } }
-            __atomic_fetch_add(&g_spu_lr_raise, 1ul, __ATOMIC_RELAXED);   /* raised under different stripes */
+            /* (2026-11-26) g_spu_lr_raise no longer counted: nobody reads it, and the one global atomic
+             * line every reservation break added to bounced between the cores */
             /* The event_status store has to be visible before the wake. The
              * waiter re-polls its predicate on a timeout as well, so a
              * straggling store costs latency and not the wakeup itself.
@@ -951,3 +1204,22 @@ unsigned kz_coh_expire(int age_s)
 #ifdef __cplusplus
 }
 #endif
+
+/* (Dead Souls) the black box: every registered SPU context's state, once per call site and stall -- called
+ * by the main thread's job wait (lifted ppu_recomp_001.cpp ds_spin_wait) after ~3 s without the job done.
+ * A lost wake-up (the main thread waiting on a job, the SPUs asleep) then shows where each SPU sleeps. */
+__attribute__((visibility("default"))) void spu_coh_dump_contexts(const char* why)
+{
+    fprintf(stderr, "[blackbox] %s: %d context slot(s)\n", why, COH_CTX_HI());
+    const int hi = COH_CTX_HI();
+    for (int i = 0; i < hi; i++) {
+        const spu_context* c = __atomic_load_n(&s_coh_ctxs[i], __ATOMIC_ACQUIRE);
+        if (!c) continue;
+        const uint64_t rw = SPU_RESV_LOAD((spu_context*)c);
+        fprintf(stderr, "[blackbox]  spu %X img %d task %d ovl %d pc 0x%05X lr 0x%05X resv %s 0x%08X ev_status 0x%X ev_mask 0x%X "
+                        "parked %ld int_en %d stop %u status 0x%X\n",
+                c->spu_id, c->image_id, c->resident_task, c->resident_ovl, (unsigned)c->pc & SPU_LS_MASK,
+                c->gpr[0]._u32[0] & SPU_LS_MASK, (rw >> 32) ? "valid" : "none", (uint32_t)rw,
+                c->event_status, c->event_mask, c->coh_parked, c->int_enable, c->stop_request, c->status);
+    }
+}

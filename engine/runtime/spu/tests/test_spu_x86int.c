@@ -52,7 +52,7 @@ int main(int argc, char** argv) {
         const int32_t imm = (int32_t)word();
         const int i10 = (int)(rnd32() & 0x3FF) - 512, i7 = (int)(rnd32() & 0x7F) - 64;
         T2(a); T2(sf); T2(ah); T2(sfh); T2(and); T2(or); T2(xor); T2(andc); T2(orc); T2(nand); T2(nor); T2(eqv);
-        T2(ceq); T2(cgt); T2(clgt); T2(ceqh); T2(cgth); T2(clgth); T2(ceqb); T2(cgtb); T2(clgtb);
+        T2(ceq); T2(cgt); T2(clgt); T2(ceqh); T2(cgth); T2(clgth); T2(ceqb); T2(cgtb); T2(clgtb); T2(absdb); T2(avgb);
         T2(shl); T2(rotm); T2(rotma); T2(rot); T2(mpy); T2(mpyu); T2(mpyh); T2(mpyhh);
         T3(selb); T3(mpya);
         TI(ai, i10); TI(sfi, i10); TI(ahi, i10); TI(sfhi, i10); TI(andi, i10); TI(ori, i10); TI(xori, i10);

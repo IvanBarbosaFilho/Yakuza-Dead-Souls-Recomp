@@ -223,6 +223,14 @@ void rsx_raise_user_cmd(uint32_t arg)
                   n, arg, mask, s_isr_qid); fflush(stderr); } }
     vm_write32(RSX_DRIVER_INFO_EA + RSX_DI_USER_CMD_PARAM, arg);
     rsx_send_event(SYS_RSX_EVENT_USER_CMD);
+    /* (Dead Souls) A title on the HLE libgcm registers its user handler with
+     * cellGcmSetUserHandler, which the lv2 event above never reaches (no ISR
+     * queue, handler mask 0): deliver it the HLE way too. Yakuza: Dead Souls'
+     * handler writes label 0xFE0 = arg, which the FIFO then acquires before the
+     * SPU-built command buffers; without it every acquire gave up after
+     * GCM_SEMA_ACQUIRE_MS and the RSX ran into half-written buffers. */
+    { extern int cellGcm_hle_user_handler_set(void); extern void cellGcmQueueUserCommand(uint32_t);
+      if (cellGcm_hle_user_handler_set()) cellGcmQueueUserCommand(arg); }
 }
 
 static void rsx_isr_queue_bringup(void)

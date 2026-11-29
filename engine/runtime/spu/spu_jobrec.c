@@ -34,6 +34,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 #ifndef _WIN32
 #include <dirent.h>   /* the replay's directory scan */
 #include "../platform/msvc_compat.h"   /* _fseeki64/_ftelli64, _aligned_malloc/_aligned_free */
@@ -125,7 +129,51 @@ typedef struct jr_hdr {
 static char     s_dir[1024];
 const char* spu_jobrec_dir(void) { return s_dir; }   /* spu_patch.c: spu_patches.txt goes beside the jobs */
 static uint32_t s_ret_pc = 0x3218;
+/* (Dead Souls) PS3_JOBREC_DS=1: libsre job chains instead of WWS -- a job call is a branch to
+ * <base>+0x0/0x2C/0x3C where <base> holds the first 16 bytes of one of the title's raw job
+ * modules (the EBOOT EAs below); its id is that module's image (161..166) and the return
+ * address is the caller's r0 at the call, not a fixed one. */
+static int s_ds;
+static _Thread_local uint32_t t_jr_ret;
+static int jr_ds_job_at(const spu_context* ctx, uint32_t pc)
+{
+    static const struct { uint32_t ea; int img; } J[] = {
+        { 0x01254500u, 161 }, { 0x01275A00u, 162 }, { 0x01241400u, 163 },
+        { 0x01252680u, 164 }, { 0x0125DA80u, 165 }, { 0x01265180u, 166 } };
+    static const uint32_t offs[] = { 0x0u, 0x2Cu, 0x3Cu };
+    for (unsigned k = 0; k < 3; k++) {
+        if (pc < offs[k]) continue;
+        const uint32_t b = pc - offs[k];
+        if (b + 16 > SPU_LS_SIZE) continue;
+        for (unsigned j = 0; j < sizeof J / sizeof J[0]; j++)
+            if (!memcmp(ctx->ls + b, vm_base + J[j].ea, 16)) return J[j].img;
+    }
+    return 0;
+}
 static long     s_max = 8, s_every = 1;
+/* (Dead Souls) PS3_JOBREC_FN=<image id>:<addr hex>[,...]: the unit is one CALL of that lifted function
+ * (a SPURS task's work per activation -- gs_task, image 4: 0x7C10), entered through the probe build's
+ * function-entry check (spu_probe_kill -> spu_jobrec_fn_call); its id is the image. Implies the DS
+ * comparison rules (PS3_JOBREC_DS). */
+enum { JR_FN_MAX = 16 };
+static struct { int img; uint32_t addr, end, ends[4]; uint32_t link_end; int any_start; } s_fn[JR_FN_MAX];   /* end != 0: a SEGMENT (see spu_jobrec_fn_call); ends: <start>-<e1>/<e2>/... */
+static int s_fn_n;
+/* (Dead Souls) with only PS3_JOBREC_FN, the global mode is ON only while a call is being recorded:
+ * armed, every hook (channels, DMA, atomics, the inline channel paths turned off) cost the SPUs enough
+ * to stall the game. g_spu_jobrec_fn_armed lets the probe build's entry check reach spu_jobrec_fn_call. */
+volatile int g_spu_jobrec_fn_armed;
+static int s_fn_mode;              /* the mode the recording runs with */
+/* (Dead Souls) segments that end at the next indirect branch (PS3_JOBREC_FN=<img>:<start>-*): the SPURS
+ * task gs_task is a state machine whose dispatcher resumes its generators by indirect branches, so a
+ * generator's work is the span from the branch to it to the next one. The indirect-branch hook opens
+ * and closes them, during recording and replay alike; no probe build is needed. While recording, the
+ * hooks are on only for DS_JOBREC_IB_SECS (default 3) after DS_JOBREC_IB_TRIGGER=<file> appears. */
+static int s_fn_ib;
+/* DS_JOBREC_IB_PER=<n>: at most n recordings per start address of the "*" segments (default 0 = only the
+ * per-module PS3_JOBREC_MAX): every generator gets its share instead of the first calls of the window. */
+static int s_ib_per;
+static uint16_t s_ib_per_n[SPU_LS_SIZE / 4];
+static volatile int s_fn_active;   /* calls being recorded now */
 static uint64_t s_after_ms = 0, s_gap_ms = 0;
 static uint8_t  s_want[JR_MAX_OVL];      /* 1 = record this overlay id */
 static int      s_stat_sec = 10;
@@ -142,6 +190,12 @@ static uint64_t jr_qpc(void) { LARGE_INTEGER q; QueryPerformanceCounter(&q); ret
 static uint64_t jr_ns(uint64_t d) { return (uint64_t)((double)d * 1e9 / (double)s_qpf); }
 static uint64_t jr_ms_now(void) { return (uint64_t)((double)(jr_qpc() - s_qpc0) * 1e3 / (double)s_qpf); }
 
+static int s_ds_raw_any(void)
+{
+    int w = getenv("PS3_JOBSTAT") != NULL;
+    for (int i = 161; i <= 166; i++) w |= s_want[i];
+    return w;
+}
 static void jr_parse_ids(const char* e, uint8_t* set, uint8_t v)
 {
     while (e && *e) {
@@ -151,6 +205,165 @@ static void jr_parse_ids(const char* e, uint8_t* set, uint8_t v)
         if (id >= 0 && id < JR_MAX_OVL) set[id] = v;
         e = end;
     }
+}
+
+/* ------------------------------------------------------------------------- */
+/* (Dead Souls) DS_GSTRACE: the dynamic map of one SPU image                 */
+/* ------------------------------------------------------------------------- */
+/* DS_GSTRACE=<image id>[:<seconds>] (gs_task = 4, the lifted spu_0003; default 3 s) with
+ * DS_GSTRACE_TRIGGER=<file>: when the file appears, every SPU operation made while that image's code
+ * is running is written to work/gstrace/<time>.gst for the given seconds, then the hooks go off again:
+ * DMA (command, LSA, EA, size and the bytes moved: a GET's source, a PUT's local-store data), channel
+ * reads (with the value read) / counts / writes, atomics (with the line), indirect branches (target and
+ * link), stops; plus one copy of each SPU's local store and registers the first time it is seen. The
+ * hooks are the job recorder's (all off: one load and a branch not taken; on, the lifted code takes
+ * the full channel path). tools/gs_task/gstrace.py reads the file. */
+#define GST_MAGIC "DSGSTR01"
+enum { GST_DMA = 1, GST_RDCH = 2, GST_RCHCNT = 3, GST_WRCH = 4, GST_ATOM = 5, GST_IB = 6, GST_STOP = 7, GST_LS = 8, GST_END = 9, GST_PROBE = 10 };
+#pragma pack(push, 1)
+typedef struct gst_rec { uint8_t type, spu; uint16_t ch; uint32_t pc, a, b, c, len; uint64_t t_ns; } gst_rec;
+#pragma pack(pop)
+static int      s_gst_img = -1, s_gst_secs = 3;
+static char     s_gst_trig[512];
+static FILE*    s_gst_f;
+static uint64_t s_gst_t0, s_gst_n[16], s_gst_bytes;
+static uint32_t s_gst_seen[64];
+static CRITICAL_SECTION s_gst_mx;
+static _Thread_local int t_gst_skip;
+/* DS_GSTRACE_SNAP=<pc>[,<pc>...][:<max>]: at every indirect branch to one of those addresses (a
+ * generator the dispatcher calls), a GST_LS record with ch = 1 -- the whole local store and register
+ * file at the call -- at most <max> (default 40) per address and trace: the starting points of an
+ * offline replay of that generator (tools/gs_task). */
+enum { GST_SNAP_MAX = 16 };
+static uint32_t s_gst_snap_pc[GST_SNAP_MAX]; static int s_gst_snap_n, s_gst_snap_max = 40, s_gst_snap_done[GST_SNAP_MAX];
+extern uint8_t* vm_base;
+static int gst_img_of(const spu_context* c)
+{
+    const uint32_t pc = c->pc & SPU_LS_MASK;
+    for (unsigned k = 0; k < SPU_RESIDENT_CODE_SLOTS; k++) {
+        const int id = c->resident_code[k].image_id;
+        if (id && pc >= c->resident_code[k].lsa && pc < c->resident_code[k].lsa + c->resident_code[k].size) return id;
+    }
+    return c->resident_task > 0 ? c->resident_task : c->image_id;
+}
+static uint64_t gst_ns(void) { return (uint64_t)((jr_qpc() - s_gst_t0) * 1000000000.0 / (double)s_qpf); }
+static void gst_write(spu_context* c, int type, uint32_t ch, uint32_t a, uint32_t b, uint32_t cc, const void* data, uint32_t len)
+{
+    EnterCriticalSection(&s_gst_mx);
+    if (s_gst_f) {
+        const uint32_t sid = c->spu_id & 63u;
+        if (!(s_gst_seen[sid] & 1u)) {   /* this SPU's first record: its local store and registers */
+            s_gst_seen[sid] |= 1u;
+            gst_rec r = { GST_LS, (uint8_t)c->spu_id, 0, c->pc & SPU_LS_MASK, (uint32_t)gst_img_of(c), 0, 0, SPU_LS_SIZE + 128u * 16u, gst_ns() };
+            fwrite(&r, sizeof r, 1, s_gst_f); fwrite(c->ls, 1, SPU_LS_SIZE, s_gst_f); fwrite(c->gpr, 16, 128, s_gst_f);
+            s_gst_bytes += sizeof r + r.len;
+        }
+        if (type == GST_IB)
+            for (int k = 0; k < s_gst_snap_n; k++)
+                if (a == s_gst_snap_pc[k] && s_gst_snap_done[k] < s_gst_snap_max) {
+                    s_gst_snap_done[k]++;
+                    gst_rec r = { GST_LS, (uint8_t)c->spu_id, 1, a, (uint32_t)gst_img_of(c), (uint32_t)k, 0, SPU_LS_SIZE + 128u * 16u, gst_ns() };
+                    fwrite(&r, sizeof r, 1, s_gst_f); fwrite(c->ls, 1, SPU_LS_SIZE, s_gst_f); fwrite(c->gpr, 16, 128, s_gst_f);
+                    s_gst_bytes += sizeof r + r.len; s_gst_n[GST_LS]++;
+                }
+        gst_rec r = { (uint8_t)type, (uint8_t)c->spu_id, (uint16_t)ch, c->pc & SPU_LS_MASK, a, b, cc, len, gst_ns() };
+        fwrite(&r, sizeof r, 1, s_gst_f);
+        if (len) fwrite(data, 1, len, s_gst_f);
+        s_gst_n[type & 15]++; s_gst_bytes += sizeof r + len;
+    }
+    LeaveCriticalSection(&s_gst_mx);
+}
+static inline int gst_mine(spu_context* c)
+{
+    return (g_spu_jobrec_mode & SPU_JOBREC_TRACE) && !t_gst_skip && s_gst_f && gst_img_of(c) == s_gst_img;
+}
+static void* gst_thread(void* arg)
+{
+    (void)arg;
+    for (;;) {
+        Sleep(200);
+        FILE* t = fopen(s_gst_trig, "rb");
+        if (!t) continue;
+        fclose(t); remove(s_gst_trig);
+        char path[700]; CreateDirectoryA("gstrace", NULL);
+        snprintf(path, sizeof path, "gstrace" JR_SEP_S "%llu.gst", (unsigned long long)time(NULL));
+        FILE* f = fopen(path, "wb");
+        if (!f) { fprintf(stderr, "[gstrace] cannot write %s\n", path); continue; }
+        setvbuf(f, NULL, _IOFBF, 8u << 20);
+        fwrite(GST_MAGIC, 1, 8, f); { uint32_t v[2] = { (uint32_t)s_gst_img, (uint32_t)sizeof(gst_rec) }; fwrite(v, 4, 2, f); }
+        EnterCriticalSection(&s_gst_mx);
+        s_gst_t0 = jr_qpc(); memset(s_gst_n, 0, sizeof s_gst_n); memset(s_gst_snap_done, 0, sizeof s_gst_snap_done); s_gst_bytes = 0; memset(s_gst_seen, 0, sizeof s_gst_seen);
+        s_gst_f = f;
+        LeaveCriticalSection(&s_gst_mx);
+        __atomic_or_fetch(&g_spu_jobrec_mode, SPU_JOBREC_TRACE, __ATOMIC_SEQ_CST);
+        fprintf(stderr, "[gstrace] image %d traced for %d s -> %s\n", s_gst_img, s_gst_secs, path);
+        Sleep((DWORD)s_gst_secs * 1000);
+        __atomic_and_fetch(&g_spu_jobrec_mode, ~SPU_JOBREC_TRACE, __ATOMIC_SEQ_CST);
+        Sleep(50);   /* a hook already past its check finishes its record */
+        EnterCriticalSection(&s_gst_mx);
+        gst_rec end = { GST_END, 0, 0, 0, 0, 0, 0, 0, gst_ns() }; fwrite(&end, sizeof end, 1, f);
+        s_gst_f = NULL; fclose(f);
+        fprintf(stderr, "[gstrace] done: %.1f MB; snapshots %llu, dma %llu, rdch %llu, rchcnt %llu, wrch %llu, atomic %llu, ib %llu, stop %llu\n",
+                s_gst_bytes / 1e6, (unsigned long long)s_gst_n[GST_LS], (unsigned long long)s_gst_n[GST_DMA], (unsigned long long)s_gst_n[GST_RDCH],
+                (unsigned long long)s_gst_n[GST_RCHCNT], (unsigned long long)s_gst_n[GST_WRCH], (unsigned long long)s_gst_n[GST_ATOM],
+                (unsigned long long)s_gst_n[GST_IB], (unsigned long long)s_gst_n[GST_STOP]);
+        LeaveCriticalSection(&s_gst_mx);
+    }
+    return NULL;
+}
+static void* ibseg_thread(void* arg)
+{
+    const char* trig = (const char*)arg;
+    const char* se = getenv("DS_JOBREC_IB_SECS"); const int secs = se && atoi(se) > 0 ? atoi(se) : 3;
+    for (;;) {
+        Sleep(200);
+        FILE* t = fopen(trig, "rb"); if (!t) continue;
+        fclose(t); remove(trig);
+        fprintf(stderr, "[jobrec] indirect-branch segments: recording for %d s\n", secs);
+        __atomic_or_fetch(&g_spu_jobrec_mode, SPU_JOBREC_IBSEG, __ATOMIC_SEQ_CST);
+        Sleep((DWORD)secs * 1000);
+        __atomic_and_fetch(&g_spu_jobrec_mode, ~SPU_JOBREC_IBSEG, __ATOMIC_SEQ_CST);
+        fprintf(stderr, "[jobrec] indirect-branch segments: window closed\n");
+    }
+    return NULL;
+}
+static void ibseg_init(void)
+{
+    static char trig[512];
+    const char* e = getenv("DS_JOBREC_IB_TRIGGER");
+    if (!s_fn_ib || !e || !*e || !g_spu_jobrec_fn_armed) return;
+    snprintf(trig, sizeof trig, "%s", e); remove(trig);
+#ifdef _WIN32
+    CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)(void*)ibseg_thread, trig, 0, NULL);
+#else
+    pthread_t th; if (pthread_create(&th, NULL, ibseg_thread, trig) == 0) pthread_detach(th);
+#endif
+    fprintf(stderr, "[jobrec] indirect-branch segments armed: the window opens when %s appears\n", trig);
+}
+static void gst_init(void)
+{
+    const char* e = getenv("DS_GSTRACE"); const char* tr = getenv("DS_GSTRACE_TRIGGER");
+    if (!e || !*e || !tr || !*tr) return;
+    s_gst_img = atoi(e); const char* c = strchr(e, ':'); if (c) s_gst_secs = atoi(c + 1) > 0 ? atoi(c + 1) : 3;
+    snprintf(s_gst_trig, sizeof s_gst_trig, "%s", tr); remove(s_gst_trig);
+    if ((e = getenv("DS_GSTRACE_SNAP")) && *e) {
+        const char* q = e;
+        while (*q && *q != ':' && s_gst_snap_n < GST_SNAP_MAX) {
+            char* end; const unsigned long v = strtoul(q, &end, 16);
+            if (end == q) break;
+            s_gst_snap_pc[s_gst_snap_n++] = (uint32_t)v & SPU_LS_MASK;
+            q = end; if (*q == ',') q++;
+        }
+        if (*q == ':' && atoi(q + 1) > 0) s_gst_snap_max = atoi(q + 1);
+        fprintf(stderr, "[gstrace] call snapshots: %d address(es), at most %d each\n", s_gst_snap_n, s_gst_snap_max);
+    }
+    InitializeCriticalSection(&s_gst_mx);
+#ifdef _WIN32
+    CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)(void*)gst_thread, NULL, 0, NULL);
+#else
+    pthread_t th; if (pthread_create(&th, NULL, gst_thread, NULL) == 0) pthread_detach(th);
+#endif
+    fprintf(stderr, "[gstrace] armed: image %d for %d s when %s appears\n", s_gst_img, s_gst_secs, s_gst_trig);
 }
 
 __attribute__((constructor)) static void jr_init(void)
@@ -174,7 +387,36 @@ __attribute__((constructor)) static void jr_init(void)
     }
     const char* e;
     if ((e = getenv("PS3_JOBREC_RET")))   s_ret_pc = (uint32_t)strtoul(e, 0, 0) & SPU_LS_MASK;
+    if ((e = getenv("PS3_JOBREC_DS")) && *e == '1') s_ds = 1;
+    if ((e = getenv("PS3_JOBREC_FN")) && *e) {
+        char buf[512]; snprintf(buf, sizeof buf, "%s", e);
+        for (char* tok = strtok(buf, ","); tok && s_fn_n < JR_FN_MAX; tok = strtok(NULL, ",")) {
+            char* c = strchr(tok, ':'); if (!c) continue;
+            char* dash = NULL;
+            s_fn[s_fn_n].img = atoi(tok); s_fn[s_fn_n].link_end = 0; s_fn[s_fn_n].any_start = 0;
+            if (c[1] == '*') { s_fn[s_fn_n].any_start = 1; s_fn[s_fn_n].addr = 0xFFFFFFFFu; dash = c + 2; }
+            else s_fn[s_fn_n].addr = (uint32_t)strtoul(c + 1, &dash, 16);
+            s_fn[s_fn_n].end = 0; memset(s_fn[s_fn_n].ends, 0, sizeof s_fn[s_fn_n].ends);
+            if (dash && dash[0] == '-' && dash[1] == '@') {      /* (Dead Souls) <start>-@<link>: one dispatcher call: ends at the
+                                                                  * next indirect CALL whose link register is <link> */
+                s_fn[s_fn_n].link_end = (uint32_t)strtoul(dash + 2, NULL, 16) & SPU_LS_MASK & ~3u;
+                s_fn[s_fn_n].ends[0] = 0xFFFFFFFEu; s_fn[s_fn_n].end = 0xFFFFFFFEu; s_fn_ib = 1;
+            } else if (dash && dash[0] == '-' && dash[1] == '*') {      /* (Dead Souls) <start>-*: ends at the next indirect branch */
+                s_fn[s_fn_n].ends[0] = 0xFFFFFFFFu; s_fn[s_fn_n].end = 0xFFFFFFFFu; s_fn_ib = 1;
+            } else if (dash && *dash == '-') {
+                char* q = dash + 1;
+                for (int j = 0; j < 4 && *q; j++) {
+                    s_fn[s_fn_n].ends[j] = (uint32_t)strtoul(q, &q, 16);
+                    if (*q == '/') q++; else break;
+                }
+                s_fn[s_fn_n].end = s_fn[s_fn_n].ends[0];
+            }
+            if (s_fn[s_fn_n].img > 0 && s_fn[s_fn_n].img < JR_MAX_OVL) { s_want[s_fn[s_fn_n].img] = 1; s_fn_n++; }
+        }
+        s_ds = 1;
+    }
     if ((e = getenv("PS3_JOBREC_MAX")))   s_max = strtol(e, 0, 0);
+    if ((e = getenv("DS_JOBREC_IB_PER"))) s_ib_per = atoi(e);
     if ((e = getenv("PS3_JOBREC_EVERY"))) s_every = strtol(e, 0, 0) > 0 ? strtol(e, 0, 0) : 1;
     if ((e = getenv("PS3_JOBREC_AFTER"))) s_after_ms = (uint64_t)(atof(e) * 1000.0);
     if ((e = getenv("PS3_JOBREC_GAP_MS"))) s_gap_ms = (uint64_t)strtoull(e, 0, 0);
@@ -189,12 +431,24 @@ __attribute__((constructor)) static void jr_init(void)
     else memset(s_want, 1, sizeof s_want);
     e = getenv("PS3_JOBREC_SKIPMOD");
     jr_parse_ids(e ? e : "219,226", s_want, 0);
+    /* PS3_JOBREC_FN without PS3_JOBREC_MOD: only the functions' images, not every raw job */
+    if (s_fn_n && !((e = getenv("PS3_JOBREC_MOD")) && *e)) {
+        memset(s_want, 0, sizeof s_want);
+        for (int k = 0; k < s_fn_n; k++) s_want[s_fn[k].img] = 1;
+    }
     if (mode & SPU_JOBREC_RECORD)
         fprintf(stderr, "[jobrec] RECORD to %s: max %ld per module, every %ld, after %.1f s, gap %llu ms, ret 0x%X\n",
                 s_dir, s_max, s_every, s_after_ms / 1000.0, (unsigned long long)s_gap_ms, s_ret_pc);
     else if (mode & SPU_JOBREC_STATS)
         fprintf(stderr, "[jobrec] STATS: job calls per module every %d s\n", s_stat_sec);
+    if (s_fn_n && (mode & SPU_JOBREC_REPLAY)) s_fn_mode = mode;
+    if (s_fn_n && (mode & SPU_JOBREC_RECORD) && !s_ds_raw_any()) {
+        s_fn_mode = mode; g_spu_jobrec_fn_armed = 1; mode = 0;
+        fprintf(stderr, "[jobrec] function recording armed (%d function(s)); hooks on only while recording\n", s_fn_n);
+    }
     g_spu_jobrec_mode = mode;
+    gst_init();
+    ibseg_init();
 }
 
 /* ------------------------------------------------------------------------- */
@@ -239,10 +493,19 @@ typedef struct jr_tls {
     uint32_t nat_atom;        /* global event index where the native's atomics are looked up from */
     uint64_t prime_ticks;     /* host time spent priming / checking for natives: not the native's own time */
     char     why[1024];
+    /* (Dead Souls) PS3_JOBREC_FN segments: the open one's end function and image, its start, when */
+    uint32_t seg_end, seg_start; int seg_img; uint64_t seg_ms, seg_q0;
+    uint32_t seg_ends[4];                         /* every function whose entry closes it (seg_end = the first) */
+    uint32_t seg_last[8]; uint32_t seg_nlast;
+    int      seg_entry_skip;                      /* (Dead Souls) replay: the first indirect branch is its own dispatch */
+    uint32_t seg_link_end;                        /* (Dead Souls) "-@<link>" segments: the dispatcher's link */
+    uint32_t seg_rets[16], seg_nrets, seg_ret_i;  /* (Dead Souls) replay: the return chain at the start (r0, then the
+                                                   * links saved in the callers' frames), reached by native returns live */     /* the last function entries inside the open segment */
 } jr_tls;
 
 static SPU_THREAD_LOCAL jr_tls* t_jr;
 
+static void jr_seg_close(jr_tls* t);
 static jr_tls* jr_tls_get(void)
 {
     if (!t_jr) {
@@ -426,7 +689,7 @@ static void jr_rec_end(jr_tls* t, spu_context* ctx, int ovl, uint32_t entry, uin
     jr_hdr h; memset(&h, 0, sizeof h);
     memcpy(h.magic, JR_MAGIC, 8);
     h.version = JR_VERSION; h.hdr_size = sizeof h; h.state_size = sizeof(jr_state); h.ev_size = sizeof(jr_ev);
-    h.ovl = ovl; h.entry_pc = entry; h.ret_pc = s_ret_pc; h.seq = (uint32_t)seq; h.spu_id = ctx->spu_id;
+    h.ovl = ovl; h.entry_pc = entry; h.ret_pc = t_jr_ret ? t_jr_ret : s_ret_pc; h.seq = (uint32_t)seq; h.spu_id = ctx->spu_id;
     h.n_ev = t->n_ev; h.data_len = t->n_data; h.n_end_lines = n_lines;
     h.t_ms = t_ms; h.dur_ns = dur_ns;
     h.n_irq = t->n_irq; h.n_irq_lr = t->n_irq_lr; h.n_get = t->n_get; h.n_put = t->n_put;
@@ -479,11 +742,67 @@ static void jr_call_job(spu_context* ctx, uint32_t ret)
     spu_drain_call(ctx, ret);     /* ... and on until it returns to the job manager */
 }
 
+static int s_ds_raw_wanted = -1;   /* (Dead Souls) any of the raw job images 161..166 recorded? */
+int spu_jobrec_fn_call(spu_context* ctx, int img, uint32_t addr);   /* (Dead Souls) below: the indirect-branch segments call it */
 int spu_jobrec_job_call(spu_context* ctx)
 {
     const int mode = g_spu_jobrec_mode;
+    if (s_fn_ib && (mode & (SPU_JOBREC_RECORD | SPU_JOBREC_REPLAY | SPU_JOBREC_IBSEG))) {
+        /* (Dead Souls) every indirect branch closes an open "-*" segment of this context and may open one */
+        const uint32_t tgt = ctx->pc & SPU_LS_MASK & ~3u;
+        jr_tls* tr = t_jr;
+        if (tr && tr->replaying && tr->ctx == ctx && tr->seg_entry_skip) {
+            tr->seg_entry_skip = 0;                  /* the replay's own dispatch of the segment's start */
+        } else if (tr && tr->replaying && tr->ctx == ctx && tr->seg_end == 0xFFFFFFFEu &&
+                   (ctx->gpr[0]._u32[0] & SPU_LS_MASK & ~3u) == tr->seg_link_end && tgt != tr->seg_link_end) {
+            spu_jobrec_fn_call(ctx, tr->seg_img, tgt);   /* a dispatcher call: always the segment's end */
+        } else if (tr && tr->replaying && tr->ctx == ctx && tr->seg_end >= 0xFFFFFFFEu && tr->seg_nrets) {
+            /* a return the live run made natively (a C return up the callers' frames): the next link of the
+             * chain the replay started on, or a later one */
+            int hit = -1;
+            for (uint32_t j = tr->seg_ret_i; j < tr->seg_nrets; j++) if (tr->seg_rets[j] == tgt) { hit = (int)j; break; }
+            if (hit >= 0) tr->seg_ret_i = (uint32_t)hit + 1;
+            else for (int k = 0; k < s_fn_n; k++)
+                if (s_fn[k].end >= 0xFFFFFFFEu) { spu_jobrec_fn_call(ctx, s_fn[k].img, tgt); break; }
+        } else
+            for (int k = 0; k < s_fn_n; k++)
+                if (s_fn[k].end >= 0xFFFFFFFEu) { spu_jobrec_fn_call(ctx, s_fn[k].img, tgt); break; }
+    }
+    if (__builtin_expect(mode & SPU_JOBREC_TRACE, 0)) {   /* the branch's target is in pc; its link in r0 */
+        const int was = gst_img_of(ctx) == s_gst_img;     /* judged at the target: entering or inside */
+        if ((was || gst_mine(ctx)) && s_gst_f && !t_gst_skip) {
+            /* payload: r80 (the gs_task dispatcher's current object) and the 64-byte record there, as the
+             * call finds it (tools/gs_task/gslife.py follows each object through its states) */
+            uint8_t pl[4 + 64];
+            const uint32_t o80 = ctx->gpr[80]._u32[0] & SPU_LS_MASK & ~15u;
+            memcpy(pl, &o80, 4);
+            if (o80 + 64u <= SPU_LS_SIZE) memcpy(pl + 4, ctx->ls + o80, 64); else memset(pl + 4, 0, 64);
+            gst_write(ctx, GST_IB, 0, ctx->pc & SPU_LS_MASK, ctx->gpr[0]._u32[0] & SPU_LS_MASK, ctx->gpr[3]._u32[0], pl, sizeof pl);
+        }
+    }
     if (!(mode & (SPU_JOBREC_RECORD | SPU_JOBREC_STATS))) return 0;
+    /* (Dead Souls) only the PS3_JOBREC_FN functions wanted: the job-head search on every indirect
+     * branch (up to 18 memcmps, the SPUs' hottest dispatch) slowed them until the game stalled */
+    if (s_ds) {
+        if (s_ds_raw_wanted < 0) {
+            int w = getenv("PS3_JOBSTAT") != NULL;
+            for (int i = 161; i <= 166; i++) w |= s_want[i];
+            s_ds_raw_wanted = w;
+        }
+        if (!s_ds_raw_wanted) return 0;
+    }
     const uint32_t pc = ctx->pc & SPU_LS_MASK;
+    uint32_t ret = s_ret_pc;
+    int ds_img = 0;
+    if (s_ds) {
+        ds_img = jr_ds_job_at(ctx, pc);
+        if (!ds_img) return 0;
+        /* (Dead Souls) a job of a module not being recorded runs untouched: wrapping every job call
+         * for the statistics alone stalled the game for seconds at a time (2026-11-27) */
+        if (!s_want[ds_img] && !s_ds_raw_wanted) return 0;
+        ret = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+        if (jr_tls_get()->active) return 0;   /* the wrapper's own entry dispatch / a nested branch */
+    } else
     if ((ctx->gpr[0]._u32[0] & SPU_LS_MASK) != s_ret_pc || ctx->resident_ovl < 200 ||
         ctx->resident_ovl >= JR_MAX_OVL || pc < 0x4000u)
         return 0;
@@ -501,7 +820,8 @@ int spu_jobrec_job_call(spu_context* ctx)
         __atomic_add_fetch(&s_aborted, 1, __ATOMIC_RELAXED);
         t->active = 0;
     }
-    const int ovl = ctx->resident_ovl;
+    const int ovl = s_ds ? ds_img : ctx->resident_ovl;
+    t_jr_ret = ret;
     const uint64_t now_ms = jr_ms_now();
     int rec = 0;
     if ((mode & SPU_JOBREC_RECORD) && s_want[ovl] && now_ms >= s_after_ms &&
@@ -517,7 +837,7 @@ int spu_jobrec_job_call(spu_context* ctx)
     uint64_t r0 = 0, r1 = 0;
     if (rec) { r0 = jr_qpc(); jr_rec_begin(t, ctx); r1 = jr_qpc(); }
     const uint64_t q0 = jr_qpc();
-    jr_call_job(ctx, s_ret_pc);
+    jr_call_job(ctx, ret);
     const uint64_t q1 = jr_qpc();
     const uint64_t ns = jr_ns(q1 - q0);
     if (PS3_FT_ON() && ns >= ps3_ft_min_ns())   /* PS3_FTRACE + PS3_JOBSTAT: the job timeline */
@@ -539,11 +859,141 @@ int spu_jobrec_job_call(spu_context* ctx)
     return 1;
 }
 
+/* (Dead Souls) PS3_JOBREC_FN: a call of a listed lifted function, from its entry check (probe
+ * build). The call is run here -- dispatched from its entry (ctx->pc = addr) and drained until it
+ * returns to the caller's link register -- recorded like a job; 1 = done, the entry check returns. */
+static __attribute__((noreturn)) void jr_fail(jr_tls* t, const char* fmt, ...);
+static void jr_seg_close(jr_tls* t)
+{
+    t->active = 0; t->recording = 0; t->seg_end = 0;
+    if (g_spu_jobrec_fn_armed && __atomic_sub_fetch(&s_fn_active, 1, __ATOMIC_ACQ_REL) == 0)
+        __atomic_and_fetch(&g_spu_jobrec_mode, SPU_JOBREC_IBSEG | SPU_JOBREC_TRACE, __ATOMIC_ACQ_REL);   /* the hooks off again (but a window's) */
+}
+
+int spu_jobrec_fn_call(spu_context* ctx, int img, uint32_t addr)
+{
+    const int mode = g_spu_jobrec_fn_armed ? s_fn_mode : g_spu_jobrec_mode;
+    if (!s_fn_n) return 0;
+    /* (Dead Souls) SEGMENTS, <img>:<start>-<end>: a SPURS task's work from the entry of <start> to the
+     * entry of <end> -- the call that gives the SPU back to the kernel, which switches tasks there and
+     * resumes this one later on another host stack, so <start> never returns to a wrapper. Nothing is
+     * wrapped: <start>'s entry opens the record and the hooks, <end>'s entry closes them, and the task
+     * goes on untouched. A replay dispatches <start> and is stopped (spu_halt) at <end>'s entry. */
+    { jr_tls* t0 = t_jr;
+      if (t0 && t0->active && t0->ctx == ctx && t0->seg_end && img == t0->seg_img) t0->seg_last[t0->seg_nlast++ & 7] = addr;
+      if (t0 && t0->active && t0->ctx == ctx && t0->seg_end &&
+          (t0->seg_end == 0xFFFFFFFFu ||
+           (t0->seg_end == 0xFFFFFFFEu && (ctx->gpr[0]._u32[0] & SPU_LS_MASK & ~3u) == t0->seg_link_end && addr != t0->seg_link_end) ||
+           (t0->seg_end != 0xFFFFFFFEu && img == t0->seg_img && (addr == t0->seg_ends[0] || addr == t0->seg_ends[1] || addr == t0->seg_ends[2] || addr == t0->seg_ends[3])))) {
+          if (t0->replaying && addr != t0->f->h->ret_pc) jr_fail(t0, "segment ended at 0x%X, recorded at 0x%X", addr, t0->f->h->ret_pc);
+          if (t0->replaying) { t0->done = 1; spu_halt(ctx); }                    /* replay: stop here */
+          if (t0->recording) {
+              t_jr_ret = addr;                                                   /* the replay's stop point */
+              const uint64_t ns = jr_ns(jr_qpc() - t0->seg_q0);
+              const uint64_t w0 = jr_qpc();
+              jr_rec_end(t0, ctx, img, t0->seg_start, ns, t0->seg_ms);
+              __atomic_add_fetch(&s_rec_ns, (long long)jr_ns(jr_qpc() - w0), __ATOMIC_RELAXED);
+          }
+          jr_seg_close(t0);
+          return 0;
+      } }
+    if (!(mode & (SPU_JOBREC_RECORD | SPU_JOBREC_STATS))) return 0;
+    int k = 0;
+    for (; k < s_fn_n; k++) {
+        if (s_fn[k].img != img) continue;
+        if (s_fn[k].addr == addr) break;
+        if (s_fn[k].any_start && s_fn[k].link_end && (ctx->gpr[0]._u32[0] & SPU_LS_MASK & ~3u) == s_fn[k].link_end &&
+            addr != s_fn[k].link_end && gst_img_of(ctx) == img) break;   /* a dispatcher call into the image */
+    }
+    if (k == s_fn_n) return 0;
+    if (ctx->irq_saved || ctx->ls != ctx->ls_store || ctx->tramp_fn) return 0;
+    jr_tls* t = jr_tls_get();
+    if (t->active) return 0;                  /* the wrapper's own dispatch of the function, or inside another record */
+    const int ovl = img;   /* the lifted image (a task runs in the SPURS kernel's context) */
+    const uint32_t ret = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+    t_jr_ret = ret;
+    const uint64_t now_ms = jr_ms_now();
+    /* PS3_JOBREC_TRIGGER=<file>: no recording until that file exists (looked for every 100 ms; removed
+     * when found) -- start it from outside with the player where the load is */
+    { static int trig = -1; static char tpath[1024]; static uint64_t next_ms;
+      if (trig < 0) { const char* te = getenv("PS3_JOBREC_TRIGGER"); trig = te && *te; if (trig) snprintf(tpath, sizeof tpath, "%s", te); }
+      if (trig == 1) {
+          if (now_ms < next_ms) goto jr_fn_norec;
+          next_ms = now_ms + 100;
+          FILE* tf = fopen(tpath, "r");
+          if (!tf) goto jr_fn_norec;
+          fclose(tf); remove(tpath); trig = 2;
+          fprintf(stderr, "[jobrec] triggered: recording from now (%s)\n", tpath);
+      } }
+    int rec = 0;
+    if (s_ib_per > 0 && s_fn[k].any_start) {
+        uint16_t* c = &s_ib_per_n[(addr & SPU_LS_MASK) >> 2];
+        if (*c >= s_ib_per) goto jr_fn_norec;
+        (*c)++;
+    }
+    if ((mode & SPU_JOBREC_RECORD) && now_ms >= s_after_ms && (s_max <= 0 || s_recorded[ovl] < s_max)) {
+        const long n = __atomic_fetch_add(&s_seen[ovl], 1, __ATOMIC_RELAXED);
+        if (n % s_every == 0 &&
+            (!s_gap_ms || now_ms - (uint64_t)s_last_rec_ms[ovl] >= s_gap_ms || !s_last_rec_ms[ovl])) {
+            s_last_rec_ms[ovl] = (long long)now_ms;
+            rec = 1;
+        }
+    }
+    if (0) { jr_fn_norec: rec = 0; }
+    /* a call that is not recorded runs untouched: the wrapper is not free for a SPURS task, which can
+     * yield inside the function (the kernel switches tasks under it) -- wrapping every call, armed but
+     * not triggered, stalled the game for seconds at a time (7.6 fps) */
+    if (!rec) return 0;
+    if (s_fn[k].end) {                        /* a segment: open it and let the task run on */
+        ctx->pc = addr;                       /* the replay dispatches from here */
+        if (g_spu_jobrec_fn_armed && __atomic_add_fetch(&s_fn_active, 1, __ATOMIC_ACQ_REL) == 1)
+            __atomic_or_fetch(&g_spu_jobrec_mode, s_fn_mode, __ATOMIC_ACQ_REL);
+        t->active = 1; t->ctx = ctx; t->recording = 1; t->replaying = 0; t->depth0 = ctx->host_depth; t->skip = 0;
+        t->seg_end = s_fn[k].end; t->seg_img = img; t->seg_start = addr; t->seg_ms = now_ms; t->seg_nlast = 0;
+        t->seg_link_end = s_fn[k].link_end;
+        memcpy(t->seg_ends, s_fn[k].ends, sizeof t->seg_ends);
+        jr_rec_begin(t, ctx);
+        t->seg_q0 = jr_qpc();
+        { static int n; if (n++ < 6) fprintf(stderr, "[jobrec] segment %d:0x%X opened (spu %X, depth %u, lr 0x%05X)\n", img, addr, ctx->spu_id, ctx->host_depth, ctx->gpr[0]._u32[0] & SPU_LS_MASK); }
+        return 0;
+    }
+    ctx->pc = addr;                           /* the replay dispatches from here, as the wrapper does now */
+    if (g_spu_jobrec_fn_armed && __atomic_add_fetch(&s_fn_active, 1, __ATOMIC_ACQ_REL) == 1)
+        __atomic_store_n(&g_spu_jobrec_mode, s_fn_mode, __ATOMIC_RELEASE);   /* the hooks on */
+    t->active = 1; t->ctx = ctx; t->recording = rec; t->replaying = 0; t->depth0 = ctx->host_depth; t->skip = 0;
+    uint64_t r0 = 0, r1 = 0;
+    if (rec) { r0 = jr_qpc(); jr_rec_begin(t, ctx); r1 = jr_qpc(); }
+    const uint64_t q0 = jr_qpc();
+    jr_call_job(ctx, ret);
+    const uint64_t ns = jr_ns(jr_qpc() - q0);
+    if (rec && t->active) {
+        const uint64_t w0 = jr_qpc();
+        jr_rec_end(t, ctx, ovl, addr, ns, now_ms);
+        __atomic_add_fetch(&s_rec_ns, (long long)jr_ns(jr_qpc() - w0 + (r1 - r0)), __ATOMIC_RELAXED);
+    }
+    t->active = 0; t->recording = 0;
+    if (g_spu_jobrec_fn_armed && __atomic_sub_fetch(&s_fn_active, 1, __ATOMIC_ACQ_REL) == 0)
+        __atomic_store_n(&g_spu_jobrec_mode, 0, __ATOMIC_RELEASE);           /* the hooks off again */
+    __atomic_add_fetch(&s_calls[ovl], 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&s_ns[ovl], (long long)ns, __ATOMIC_RELAXED);
+    if ((long long)ns > s_max_ns[ovl]) s_max_ns[ovl] = (long long)ns;
+    return 1;
+}
+
 void spu_jobrec_unwound(spu_context* ctx)
 {
     jr_tls* t = t_jr;
     if (t && t->active && t->ctx == ctx) {
         t->skip = 0;   /* an unwind out of a bypassed call (a stop that exits) */
+        if (t->seg_end && !t->replaying) {    /* (Dead Souls) a segment cut short: dropped, the hooks off */
+            { static int n; if (n++ < 6) {
+                fprintf(stderr, "[jobrec] segment 0x%X unwound before 0x%X (pc 0x%05X, lr 0x%05X); last entries:", t->seg_start, t->seg_end, ctx->pc & SPU_LS_MASK, ctx->gpr[0]._u32[0] & SPU_LS_MASK);
+                for (uint32_t q = t->seg_nlast > 8 ? t->seg_nlast - 8 : 0; q < t->seg_nlast; q++) fprintf(stderr, " 0x%X", t->seg_last[q & 7]);
+                fprintf(stderr, "\n"); } }
+            __atomic_add_fetch(&s_aborted, 1, __ATOMIC_RELAXED);
+            jr_seg_close(t);
+            return;
+        }
         if (t->recording) __atomic_add_fetch(&s_aborted, 1, __ATOMIC_RELAXED);
         if (!t->replaying) t->active = 0;
     }
@@ -573,9 +1023,39 @@ static void jr_fail(jr_tls* t, const char* fmt, ...)
     for (;;) abort();   /* spu_halt returns only when no landing pad is armed */
 }
 
+/* (Dead Souls) PS3_JOBREPLAY_OUTPUTS=1: a replay judged by what it PRODUCES, not by its operation stream --
+ * for a rewrite that no longer speaks the DMA protocol (tools/gs_task/REWRITE_PLAN.md). Guest memory is primed
+ * with the recorded GET bytes and atomic lines (spu_native_replay_begin's priming); DMA and the MFC
+ * channels execute for real against it; atomics and every channel whose value comes from outside are still
+ * served from the recording (the stream skips the protocol events). At the end: the final image of every
+ * byte the recording PUT to main memory (or stored by a successful PUTLLC), the local store, the registers. */
+static int s_outputs = -1;
+static int jr_outputs(void)
+{
+    if (__builtin_expect(s_outputs < 0, 0)) { const char* e = getenv("PS3_JOBREPLAY_OUTPUTS"); s_outputs = e && *e == '1'; }
+    return s_outputs;
+}
+static int jr_protocol_ev(const jr_ev* e)
+{
+    if (e->type == EV_DMA) return 1;
+    if (e->type == EV_WRCH) return (e->ch >= 16 && e->ch <= 23) || e->ch == 26;            /* MFC_LSA..MFC_WrTagUpdate, ListStallAck */
+    if (e->type == EV_RDCH) return e->ch == 24 || e->ch == 25 || e->ch == 27;               /* RdTagStat, RdListStallStat, RdAtomicStat */
+    if (e->type == EV_RCHCNT) return e->ch >= 16 && e->ch <= 27;
+    return 0;
+}
+static int jr_protocol_op(int type, uint32_t ch)
+{
+    jr_ev e; memset(&e, 0, sizeof e); e.type = (uint8_t)type; e.ch = (uint16_t)ch; return jr_protocol_ev(&e);
+}
+static void jr_skip_protocol(jr_tls* t, int s)
+{
+    while (t->cur[s] < t->f->ns[s] && jr_protocol_ev(&t->f->ev[t->f->sidx[s][t->cur[s]]])) t->cur[s]++;
+}
+
 static const jr_ev* jr_next(jr_tls* t, int type, uint32_t ch)
 {
     const int s = t->ctx->irq_saved ? 1 : 0;
+    if (t->replaying && jr_outputs()) jr_skip_protocol(t, s);
     if (t->cur[s] >= t->f->ns[s])
         jr_fail(t, "extra %s ch/cmd 0x%X: the recording's stream %d has no more operations",
                 s_ev_name[type], ch, s);
@@ -607,6 +1087,12 @@ static int jr_served_rchcnt(uint32_t ch)
 /* ------------------------------------------------------------------------- */
 int spu_jobrec_rdch(spu_context* ctx, uint32_t ch, uint32_t* out)
 {
+    { jr_tls* t0 = jr_on(ctx); if (t0 && t0->replaying && jr_outputs() && jr_protocol_op(EV_RDCH, ch)) return 0; }
+    if (__builtin_expect(gst_mine(ctx), 0) && !jr_on(ctx)) {
+        t_gst_skip = 1; const u128 v = spu_rdch(ctx, ch); t_gst_skip = 0;
+        gst_write(ctx, GST_RDCH, ch, v._u32[0], 0, 0, NULL, 0);
+        *out = v._u32[0]; return 1;
+    }
     jr_tls* t = jr_on(ctx);
     if (!t) return 0;
     if (t->skip & JR_SKIP_RDCH) { t->skip &= ~(unsigned)JR_SKIP_RDCH; return 0; }   /* the recorder's own call */
@@ -637,6 +1123,12 @@ int spu_jobrec_rdch(spu_context* ctx, uint32_t ch, uint32_t* out)
 
 int spu_jobrec_rchcnt(spu_context* ctx, uint32_t ch, uint32_t* out)
 {
+    { jr_tls* t0 = jr_on(ctx); if (t0 && t0->replaying && jr_outputs() && jr_protocol_op(EV_RCHCNT, ch)) return 0; }
+    if (__builtin_expect(gst_mine(ctx), 0) && !jr_on(ctx)) {
+        t_gst_skip = 1; const uint32_t v = spu_rchcnt(ctx, ch); t_gst_skip = 0;
+        gst_write(ctx, GST_RCHCNT, ch, v, 0, 0, NULL, 0);
+        *out = v; return 1;
+    }
     jr_tls* t = jr_on(ctx);
     if (!t) return 0;
     if (t->skip & JR_SKIP_RCHCNT) { t->skip &= ~(unsigned)JR_SKIP_RCHCNT; return 0; }   /* the recorder's own call */
@@ -667,6 +1159,8 @@ int spu_jobrec_rchcnt(spu_context* ctx, uint32_t ch, uint32_t* out)
 
 int spu_jobrec_wrch(spu_context* ctx, uint32_t ch, uint32_t v)
 {
+    { jr_tls* t0 = jr_on(ctx); if (t0 && t0->replaying && jr_outputs() && jr_protocol_op(EV_WRCH, ch)) return 0; }
+    if (__builtin_expect(gst_mine(ctx), 0)) gst_write(ctx, GST_WRCH, ch, v, 0, 0, NULL, 0);
     jr_tls* t = jr_on(ctx);
     if (!t) return 0;
     if (t->skip & JR_SKIP_WRCH) { t->skip &= ~(unsigned)JR_SKIP_WRCH; return 0; }   /* the recorder's own call */
@@ -698,6 +1192,14 @@ static int jr_dma_copies(uint32_t lsa, uint64_t ea, uint32_t size, uint32_t cmd,
 
 int spu_jobrec_dma(spu_context* ctx, uint32_t lsa, uint64_t ea, uint32_t size, uint32_t cmd, int* rc)
 {
+    { jr_tls* t0 = jr_on(ctx); if (t0 && t0->replaying && jr_outputs()) return 0; }   /* executes against primed guest memory */
+    if (__builtin_expect(gst_mine(ctx), 0)) {
+        const uint32_t l = lsa & SPU_LS_MASK, n = size > SPU_LS_SIZE - l ? SPU_LS_SIZE - l : (size > 0x4000u ? 0x4000u : size);
+        const int put = (cmd & 0xF0) == 0x20 || (cmd & 0xF0) == 0x30;   /* PUT* (0x2x), PUTR/list puts (0x3x) */
+        const int get = (cmd & 0xF0) == 0x40;
+        const void* src = put ? (const void*)&ctx->ls[l] : get ? (const void*)(vm_base + (uint32_t)ea) : NULL;
+        gst_write(ctx, GST_DMA, cmd, l, (uint32_t)ea, size, src, src ? n : 0);
+    }
     jr_tls* t = jr_on(ctx);
     if (!t) return 0;
     const uint32_t l = lsa & SPU_LS_MASK;
@@ -745,6 +1247,12 @@ static int jr_is_atomic(uint32_t cmd)
 /* payload: LS line before (128), LS line after (128), resv_line after (128), resv_word after (8) */
 int spu_jobrec_atomic(spu_context* ctx, uint32_t cmd, int* handled)
 {
+    if (__builtin_expect(gst_mine(ctx), 0)) {
+        const uint32_t ea = ctx->mfc_eal & ~127u;
+        const int from_ls = cmd != 0xD0;   /* GETLLAR: the line in memory; PUTLLC/PUTLLUC/PUTQLLUC: the LS line */
+        gst_write(ctx, GST_ATOM, cmd, ctx->mfc_lsa & SPU_LS_MASK & ~127u, ea, 0,
+                  from_ls ? (const void*)&ctx->ls[ctx->mfc_lsa & SPU_LS_MASK & ~127u] : (const void*)(vm_base + ea), 128);
+    }
     jr_tls* t = jr_on(ctx);
     if (!t) return 0;
     if (t->skip & JR_SKIP_ATOM) { t->skip &= ~(unsigned)JR_SKIP_ATOM; return 0; }   /* the recorder's own call */
@@ -787,6 +1295,7 @@ int spu_jobrec_atomic(spu_context* ctx, uint32_t cmd, int* handled)
 /* payload: status after, rcv_evt[4], rcv_evt_n, rcv_evt_i */
 int spu_jobrec_stop(spu_context* ctx)
 {
+    if (__builtin_expect(gst_mine(ctx), 0)) gst_write(ctx, GST_STOP, ctx->stop_code & 0xFFFF, 0, 0, 0, NULL, 0);
     jr_tls* t = jr_on(ctx);
     if (!t) return 0;
     if (t->skip & JR_SKIP_STOP) { t->skip &= ~(unsigned)JR_SKIP_STOP; return 0; }   /* the recorder's own call */
@@ -1214,7 +1723,8 @@ static int jr_compare_end(const jr_file* f, spu_context* ctx, const uint8_t* rec
     const int api2 = t_api_pass == 2;
     for (size_t i = 0; i < sizeof s_end_fields / sizeof s_end_fields[0]; i++) {
         const jr_field* d = &s_end_fields[i];
-        if (d->dispatch && s_interp) continue;
+        if (d->dispatch && (s_interp || s_ds)) continue;   /* (Dead Souls) recorded on the interpreter: the dispatch bookkeeping differs by design */
+        if (s_ds && d->off == offsetof(jr_state, resident_code)) continue;   /* (Dead Souls) and the resident slots with it */
         if (api2 && d->off != offsetof(jr_state, pc) && d->off != offsetof(jr_state, status) &&
             d->off != offsetof(jr_state, stop_code) && d->off != offsetof(jr_state, resident_ovl) &&
             d->off != offsetof(jr_state, int_enable) && d->off != offsetof(jr_state, irq_saved)) continue;
@@ -1239,8 +1749,28 @@ static int jr_compare_end(const jr_file* f, spu_context* ctx, const uint8_t* rec
      * ABI-visible ones are compared -- the link, the stack pointer, r3, r80..r127. The
      * job's outputs (DMA, channels, atomics) and the local store are compared in full. */
     const int abi_only = g_spu_native_ran != 0 || api2;
+    /* (Dead Souls) PS3_JOBREPLAY_DEAD=<file>, lines "0x<target>:r,r,...": registers the demanded-lanes
+     * analysis (tools/gs_task/spudemand.py --dispatch-targets) proved dead at that indirect-branch target.
+     * A segment that ended at that target leaves them out of the end compare: a raised lift
+     * (SPU_RAISE_FILE) may leave a dead temporary's unused lanes different. Everything else, the local
+     * store and every operation, is compared in full. */
+    static int s_dead_n = -1; static struct { uint32_t pc; uint8_t r[128]; } s_dead[256];
+    if (s_dead_n < 0) {
+        s_dead_n = 0; const char* e = getenv("PS3_JOBREPLAY_DEAD");
+        FILE* df = e && *e ? fopen(e, "r") : NULL; char ln[1024];
+        while (df && fgets(ln, sizeof ln, df) && s_dead_n < 256) {
+            char* q = NULL; const unsigned long pc = strtoul(ln, &q, 16);
+            if (!q || *q != ':') continue;
+            memset(s_dead[s_dead_n].r, 0, 128); s_dead[s_dead_n].pc = (uint32_t)pc;
+            for (q++; *q && *q != '\n';) { const long r = strtol(q, &q, 10); if (r >= 0 && r < 128) s_dead[s_dead_n].r[r] = 1; if (*q == ',') q++; else break; }
+            s_dead_n++;
+        }
+        if (df) { fclose(df); fprintf(stderr, "[jobreplay] PS3_JOBREPLAY_DEAD: dead registers at %d target(s)\n", s_dead_n); }
+    }
+    const uint8_t* dead = NULL;
+    for (int k = 0; k < s_dead_n; k++) if (s_dead[k].pc == f->h->ret_pc) { dead = s_dead[k].r; break; }
     for (int r = 0; r < 128; r++)
-        if (!(abi_only && (r == 2 || (r >= 4 && r < 80))) && memcmp(&ctx->gpr[r], &f->gpr1[r], 16)) {
+        if (!(abi_only && (r == 2 || (r >= 4 && r < 80))) && !(dead && dead[r]) && memcmp(&ctx->gpr[r], &f->gpr1[r], 16)) {
             int nr = 0; for (int q = 0; q < 128; q++) nr += memcmp(&ctx->gpr[q], &f->gpr1[q], 16) != 0;
             snprintf(why, wn, "end register r%d = %08X %08X %08X %08X, recording %08X %08X %08X %08X (%d registers differ)",
                      r, ctx->gpr[r]._u32[0], ctx->gpr[r]._u32[1], ctx->gpr[r]._u32[2], ctx->gpr[r]._u32[3],
@@ -1557,6 +2087,52 @@ static int s_break_get = 0;   /* PS3_JOBREPLAY_BREAK=get: corrupt one served GET
  * transfers and channel waits. */
 typedef struct jr_slot { SRWLOCK lock; spu_context* ctx; uint64_t t0_ms; } jr_slot;
 
+/* PS3_JOBREPLAY_LS_SKIP=<lo>-<hi>[,...] (hex): local-store ranges an outputs replay does not compare (the
+ * words a rewrite owns differently: the protocol's own bookkeeping); declared dead like a native's. */
+static void jr_outputs_ls_skip(void)
+{
+    const char* e = getenv("PS3_JOBREPLAY_LS_SKIP");
+    for (const char* q = e; q && *q; ) {
+        char* end; const unsigned long lo = strtoul(q, &end, 16);
+        if (end == q || *end != '-') break;
+        const unsigned long hi = strtoul(end + 1, &end, 16);
+        spu_native_dead_ls((uint32_t)lo, (uint32_t)hi);
+        q = end; if (*q == ',') q++;
+    }
+}
+/* the final image of every main-memory byte the recording wrote -- by a PUT or a successful PUTLLC; the
+ * last write of a byte is the one that must be there */
+static int jr_outputs_check(const jr_file* f, char* why, size_t wn)
+{
+    enum { H = 1 << 14 };
+    static SPU_THREAD_LOCAL uint32_t key[H]; static SPU_THREAD_LOCAL uint16_t done[H]; static SPU_THREAD_LOCAL uint32_t gen_k[H];
+    static SPU_THREAD_LOCAL uint32_t gen = 0; gen++;
+    unsigned checked = 0;
+    for (uint32_t i = f->h->n_ev; i-- > 0; ) {
+        const jr_ev* e = &f->ev[i];
+        const uint8_t* rec = NULL; uint32_t ea = 0, n = 0;
+        if (e->type == EV_DMA && e->len && mfc_is_put(e->ch)) { rec = f->data + e->off; ea = e->b; n = e->len; }
+        else if (e->type == EV_ATOM && e->ch == MFC_PUTLLC_CMD && e->c == 0 && e->len >= 128) { rec = f->data + e->off; ea = e->b & ~127u; n = 128; }
+        if (!rec) continue;
+        for (uint32_t k = 0; k < n; k++) {
+            const uint32_t a = ea + k, line = a >> 4; const unsigned bit = a & 15;
+            uint32_t h = (line * 2654435761u) & (H - 1);
+            while (gen_k[h] == gen && key[h] != line) h = (h + 1) & (H - 1);
+            if (gen_k[h] != gen) { gen_k[h] = gen; key[h] = line; done[h] = 0; }
+            if (done[h] & (1u << bit)) continue;        /* a later write of this byte already decided it */
+            done[h] |= (uint16_t)(1u << bit);
+            checked++;
+            if (vm_base[a] != rec[k]) {
+                snprintf(why, wn, "outputs: main memory 0x%08X is %02X, the recording wrote %02X (%s of 0x%X bytes at 0x%08X)",
+                         a, vm_base[a], rec[k], e->type == EV_DMA ? "PUT" : "PUTLLC", n, ea);
+                return 0;
+            }
+        }
+    }
+    (void)checked;
+    return 1;
+}
+
 static void jr_replay_one(const jr_file* f, jr_result* r, uint8_t* rec_ls, jr_slot* slot)
 {
     jr_tls* t = jr_tls_get();
@@ -1567,10 +2143,35 @@ static void jr_replay_one(const jr_file* f, jr_result* r, uint8_t* rec_ls, jr_sl
     memcpy(ctx->ls, f->ls0, SPU_LS_SIZE);
     t->active = 1; t->ctx = ctx; t->recording = 0; t->replaying = 1; t->skip = 0;
     t->f = f; t->cur[0] = t->cur[1] = 0; t->failed = 0; t->done = 0; t->why[0] = 0;
+    t->seg_end = 0; t->seg_entry_skip = 0; t->seg_nrets = 0; t->seg_ret_i = 0;
+    for (int k = 0; k < s_fn_n; k++)        /* (Dead Souls) a segment: stopped at its end function's entry */
+        if (s_fn[k].end && s_fn[k].img == f->h->ovl && (s_fn[k].addr == f->h->entry_pc || s_fn[k].any_start)) {
+            for (int j = 0; j < 4; j++) if (s_fn[k].ends[j] && (s_fn[k].ends[j] == f->h->ret_pc || s_fn[k].ends[j] >= 0xFFFFFFFEu)) {
+                t->seg_end = s_fn[k].end; t->seg_img = s_fn[k].img;
+                memcpy(t->seg_ends, s_fn[k].ends, sizeof t->seg_ends);
+                t->seg_entry_skip = s_fn[k].end >= 0xFFFFFFFEu;
+                t->seg_link_end = s_fn[k].link_end;
+                if (s_fn[k].end >= 0xFFFFFFFEu) {
+                    t->seg_nrets = 0; t->seg_ret_i = 0;
+                    t->seg_rets[t->seg_nrets++] = f->gpr0[0]._u32[0] & SPU_LS_MASK & ~3u;
+                    uint32_t fr = f->gpr0[1]._u32[0] & SPU_LS_MASK & ~15u;
+                    for (int d = 0; d < 15 && fr && fr < SPU_LS_SIZE - 32; d++) {
+                        const uint8_t* q = f->ls0 + fr + 16;    /* this frame's link slot (the callee's saved LR) */
+                        const uint32_t ln = ((uint32_t)q[0] << 24 | (uint32_t)q[1] << 16 | (uint32_t)q[2] << 8 | q[3]) & SPU_LS_MASK & ~3u;
+                        if (ln && t->seg_nrets < 16) t->seg_rets[t->seg_nrets++] = ln;
+                        const uint8_t* b = f->ls0 + fr;          /* the back chain */
+                        const uint32_t nx = ((uint32_t)b[0] << 24 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 8 | b[3]) & SPU_LS_MASK & ~15u;
+                        if (nx <= fr) break;
+                        fr = nx;
+                    }
+                }
+            }
+        }
     AcquireSRWLockExclusive(&slot->lock); slot->ctx = ctx; slot->t0_ms = jr_ms_now(); ReleaseSRWLockExclusive(&slot->lock);
     const uint64_t q0 = jr_qpc();
     g_spu_native_ran = 0; t_dead_n = 0; t_primed_n = 0; t->guest_locked = 0; t->native_ran = 0; t->prime_ticks = 0; t->nat_atom = 0;
     t_api_pass = s_api_native ? 1 : 0; t_api_n = 0; t_api_i = 0; t_api_over = 0;
+    if (jr_outputs()) { spu_native_replay_begin(ctx); jr_outputs_ls_skip(); }   /* guest memory as the recording saw it */
     const int halted = spu_run_with_halt(jr_replay_entry, ctx);
     if (g_spu_native_ran) __atomic_add_fetch(&s_native_jobs, 1, __ATOMIC_RELAXED);
     AcquireSRWLockExclusive(&slot->lock); slot->ctx = NULL; ReleaseSRWLockExclusive(&slot->lock);
@@ -1579,11 +2180,12 @@ static void jr_replay_one(const jr_file* f, jr_result* r, uint8_t* rec_ls, jr_sl
     r->rec_us = f->h->dur_ns / 1e3;
     if (t->failed) {
         r->pass = 0; snprintf(r->why, sizeof r->why, "%s", t->why);
-    } else if (halted || !t->done) {
+    } else if ((halted && !t->seg_end) || !t->done) {
         r->pass = 0;
         snprintf(r->why, sizeof r->why, "the job did not return (halted=%d stop_request=%u status=0x%X pc=0x%05X)",
                  halted, ctx->stop_request, ctx->status, ctx->pc & SPU_LS_MASK);
-    } else if (t->cur[0] != f->ns[0] || t->cur[1] != f->ns[1]) {
+    } else if ((jr_outputs() ? (jr_skip_protocol(t, 0), jr_skip_protocol(t, 1), 0) : 0),
+               t->cur[0] != f->ns[0] || t->cur[1] != f->ns[1]) {
         r->pass = 0;
         const int s = t->cur[0] != f->ns[0] ? 0 : 1;
         const jr_ev* e = &f->ev[f->sidx[s][t->cur[s]]];
@@ -1596,6 +2198,7 @@ static void jr_replay_one(const jr_file* f, jr_result* r, uint8_t* rec_ls, jr_sl
             memcpy(rec_ls + (a & SPU_LS_MASK & ~15u), f->end_lines + 20 * i + 4, 16);
         }
         r->pass = jr_compare_end(f, ctx, rec_ls, r->why, sizeof r->why);
+        if (r->pass == 1 && jr_outputs()) r->pass = jr_outputs_check(f, r->why, sizeof r->why);
     }
     if (s_api_native && r->pass == 1 && t_api_n > 0 && !t_api_over) {
         /* pass 2: the same job with the native runner's API */
@@ -1900,4 +2503,19 @@ int spu_jobreplay_main(void)
     printf("[jobreplay] report: %s\n", rp);
     fflush(stdout);
     return (nf || nbad || ndet || n == 0) ? 1 : 0;
+}
+
+
+/* (Dead Souls) a probe the lifted code can call at a function entry (a native rewrite that returns 0, see
+ * tools/gs_task): while DS_GSTRACE runs, one GST_PROBE record (ch = tag, a = r3, b = r4, c = r5) with
+ * 32 bytes at r4 and 128 bytes at r3. gs_task: tag 1 = 0x079B0, a worker (r3) takes a command (r4). */
+__attribute__((visibility("default"))) void spu_gst_probe(spu_context* ctx, uint32_t tag)
+{
+    if (!(g_spu_jobrec_mode & SPU_JOBREC_TRACE) || !s_gst_f || t_gst_skip) return;
+    if (gst_img_of(ctx) != s_gst_img && !gst_mine(ctx)) return;
+    const uint32_t r3 = ctx->gpr[3]._u32[0] & SPU_LS_MASK, r4 = ctx->gpr[4]._u32[0] & SPU_LS_MASK;
+    uint8_t pl[32 + 128];
+    if (r4 + 32u <= SPU_LS_SIZE) memcpy(pl, ctx->ls + r4, 32); else memset(pl, 0, 32);
+    if (r3 + 128u <= SPU_LS_SIZE) memcpy(pl + 32, ctx->ls + r3, 128); else memset(pl + 32, 0, 128);
+    gst_write(ctx, GST_PROBE, tag, r3, r4, ctx->gpr[5]._u32[0], pl, sizeof pl);
 }

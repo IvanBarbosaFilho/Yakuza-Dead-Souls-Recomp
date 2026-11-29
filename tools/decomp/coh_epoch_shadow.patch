@@ -1,0 +1,87 @@
+--- spu_coherency.c.before_epoch	2026-11-27 21:13:02.636527185 -0300
++++ spu_coherency.c	2026-11-28 22:10:31.502817830 -0300
+@@ -403,6 +403,59 @@
+  * threads' reservations, but skips the SPU notify. Bits are only ever set (a superset). */
+ static unsigned char s_coh_spu_bitmap[SPU_COH_BITMAP_SZ];
+ static int s_coh_split = -1;
++/* (Dead Souls, 2026-11-28) DS_COH_EPOCH: a PPU store to a line no SPU has reserved AGAIN since the last
++ * notify of that line needs no notify (that notify broke every reservation the line had; a new one
++ * stamps the line first). Every SPU reservation (spu_coh_reserve, before it reads the line, seq_cst)
++ * writes a unique stamp {line, reserver, count} into the line's slot of a hashed table; a PPU store,
++ * after ppu_resv_clear's seq_cst fence, skips notify_spus when the slot holds this line's stamp and that
++ * stamp is the one the last notify recorded. The same Dekker pair as PS3_SPU_COH_SPLIT: either the store
++ * sees the new stamp (and notifies) or the reservation's read sees the store. A slot another line took
++ * (a hash collision) never matches: notify. 1 = skip, 2 = shadow (count what would be skipped, notify
++ * anyway), 0/unset = off. */
++#define COH_EP_SLOTS (1u << 16)
++static uint64_t s_coh_ep[COH_EP_SLOTS];       /* line << 39 | reserver << 32 | count */
++static uint64_t s_coh_ep_ntf[COH_EP_SLOTS];   /* the stamp the last notify of the slot's line saw */
++static int s_coh_ep_mode = -1;
++static _Thread_local uint64_t t_coh_ep_id, t_coh_ep_n;
++static uint32_t s_coh_ep_ids;
++static unsigned long s_ep_skip_tot, s_ep_ntf_tot;
++static _Thread_local unsigned long t_ep_skip, t_ep_ntf;
++static inline uint32_t coh_ep_slot(uint32_t line) { return ((line >> 7) * 2654435761u) >> 16; }
++static int coh_ep_mode(void)
++{
++    if (__builtin_expect(s_coh_ep_mode < 0, 0)) {
++        const char* e = getenv("DS_COH_EPOCH"); s_coh_ep_mode = e ? atoi(e) : 0;
++        fprintf(stderr, "[coh-epoch] %s (DS_COH_EPOCH)\n", s_coh_ep_mode == 1 ? "on: a store to a line not reserved again since its last notify skips the SPU notify"
++                                                       : s_coh_ep_mode == 2 ? "shadow: counts the notifies it would skip" : "off");
++    }
++    return s_coh_ep_mode;
++}
++/* an SPU reservation of `line`: a fresh stamp in its slot, sequentially consistent (before the line is read) */
++static inline void coh_ep_stamp(uint32_t line)
++{
++    if (__builtin_expect(t_coh_ep_id == 0, 0)) t_coh_ep_id = (uint64_t)(__atomic_add_fetch(&s_coh_ep_ids, 1u, __ATOMIC_RELAXED) & 127u) + 1u;
++    const uint64_t st = ((uint64_t)(line >> 7) << 39) | (t_coh_ep_id << 32) | (++t_coh_ep_n & 0xFFFFFFFFu);
++    __atomic_exchange_n(&s_coh_ep[coh_ep_slot(line)], st, __ATOMIC_SEQ_CST);
++}
++static void coh_ep_count(int skipped)
++{
++    if (skipped) t_ep_skip++; else t_ep_ntf++;
++    if (((t_ep_skip + t_ep_ntf) & 0xFFFFu) == 0) {
++        __atomic_add_fetch(&s_ep_skip_tot, t_ep_skip, __ATOMIC_RELAXED);
++        __atomic_add_fetch(&s_ep_ntf_tot, t_ep_ntf, __ATOMIC_RELAXED);
++        t_ep_skip = t_ep_ntf = 0;
++        static long long s_last;
++        struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
++        const long long now = (long long)ts.tv_sec;
++        long long last = __atomic_load_n(&s_last, __ATOMIC_RELAXED);
++        if (now - last >= 10 && __atomic_compare_exchange_n(&s_last, &last, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++            const unsigned long sk = __atomic_exchange_n(&s_ep_skip_tot, 0ul, __ATOMIC_RELAXED);
++            const unsigned long nt = __atomic_exchange_n(&s_ep_ntf_tot, 0ul, __ATOMIC_RELAXED);
++            if (last) fprintf(stderr, "[coh-epoch] %lld s: %lu PPU notifies %s (no SPU reservation since the line's last notify), %lu notified (%.0f%%)\n",
++                              now - last, sk, s_coh_ep_mode == 1 ? "skipped" : "skippable", nt, 100.0 * sk / (double)(sk + nt + 1));
++        }
++    }
++}
+ 
+ /* Zero until the first GETLLAR anywhere. Keeps the PPU fast path off the
+  * bitmap entirely for a title that runs no SPU code, and keeps every existing
+@@ -738,6 +791,7 @@
+         if (!(__atomic_load_n(&s_coh_spu_bitmap[ln >> 3], __ATOMIC_ACQUIRE) & b))
+             __atomic_fetch_or(&s_coh_spu_bitmap[ln >> 3], b, __ATOMIC_SEQ_CST);
+     }
++    if (coh_ep_mode()) coh_ep_stamp(ea & ~127u);
+     coh_mark_line(ea);
+ 
+     if (!ctx) return;
+@@ -960,6 +1014,16 @@
+         }
+         split_count(0);
+     }
++    if (coh_ep_mode()) {
++        const uint32_t line = ea & ~127u, sl = coh_ep_slot(line);
++        const uint64_t st = __atomic_load_n(&s_coh_ep[sl], __ATOMIC_SEQ_CST);   /* after ppu_resv_clear's fence */
++        const int same = (uint32_t)(st >> 39) == (line >> 7) && __atomic_load_n(&s_coh_ep_ntf[sl], __ATOMIC_ACQUIRE) == st;
++        coh_ep_count(same);
++        if (same && s_coh_ep_mode == 1) return;
++        notify_spus(line);
++        if ((uint32_t)(st >> 39) == (line >> 7)) __atomic_store_n(&s_coh_ep_ntf[sl], st, __ATOMIC_RELEASE);   /* every reservation up to `st` is broken */
++        return;
++    }
+     notify_spus(ea & ~127u);
+ }
+ 

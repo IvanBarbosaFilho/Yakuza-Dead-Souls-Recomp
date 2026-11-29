@@ -238,6 +238,19 @@ static void trim(char*& s)
     for (char* e = s + strlen(s) - 1; e >= s && (*e == '\n' || *e == '\r' || *e == ' ' || *e == '\t' || *e == '"'); e--) *e = 0;
 }
 
+/* PS3RECOMP_RENDER_SCALE as a factor: a number, or 720p/native (1), 1080p (1.5), 1440p (2), 4k/2160p (3).
+ * "720p" read with atof alone was 720 -- the menu then showed (and on any change saved) 4K. */
+static double render_scale_value(const char* e)
+{
+    if (!e || !*e) return 1.0;
+    if (!SDL_strcasecmp(e, "720p") || !SDL_strcasecmp(e, "native")) return 1.0;
+    if (!SDL_strcasecmp(e, "1080p")) return 1.5;
+    if (!SDL_strcasecmp(e, "1440p")) return 2.0;
+    if (!SDL_strcasecmp(e, "4k") || !SDL_strcasecmp(e, "2160p")) return 3.0;
+    const double v = atof(e);
+    return v > 0.0 ? v : 1.0;
+}
+
 static int var_index(const char* k)
 {
     for (int i = 0; i < V_N; i++) if (!strcmp(k, kVar[i])) return i;
@@ -1300,11 +1313,7 @@ static void ui_load(void)
       const bool culls = t < 0 || spu_patch_alt(t) == 0;
       const char* e = getenv(kVar[V_EDGE_VP]);       /* [edgevp] culling at the render resolution */
       s_ui.mesh_trim = !culls ? 1 : (e && e[0] == '0') ? 2 : 0; }
-    { const char* e = getenv(kVar[V_RENDER_SCALE]);   /* [res] numbers or 720p/1080p/1440p/4k */
-      double v = e ? atof(e) : 1.0;
-      if (e && !SDL_strcasecmp(e, "1080p")) v = 1.5;
-      else if (e && !SDL_strcasecmp(e, "1440p")) v = 2.0;
-      else if (e && (!SDL_strcasecmp(e, "4k") || !SDL_strcasecmp(e, "2160p"))) v = 3.0;
+    { const double v = render_scale_value(getenv(kVar[V_RENDER_SCALE]));   /* [res] numbers or 720p/1080p/1440p/4k */
       s_ui.scale = v >= 2.5 ? 3 : v >= 1.75 ? 2 : v >= 1.25 ? 1 : 0; }
     { const int v = vk_postfx_aniso();
       s_ui.aniso = v >= 16 ? 4 : v >= 8 ? 3 : v >= 4 ? 2 : v >= 2 ? 1 : 0; }
@@ -2068,6 +2077,18 @@ extern "C" int vk_overlay_draw(VkCommandBuffer cmd, uint32_t index, VkImage imag
     if (s_open && (!was_open || s_ui_stale)) { ui_load(); s_ui_stale = false; }
     was_open = s_open;
 
+    /* (Dead Souls) the HUD alone (menu closed, no notice): its numbers change a few times a second,
+     * but building it -- ImGui frame, text formatting, layout -- every present was ~8% of the RSX
+     * thread, the game's bottleneck. Rebuilt at most every PS3RECOMP_HUD_MS (default 100 ms); in
+     * between, the last frame's draw data is recorded again. 0 = every frame, as before. */
+    static double s_hud_built_t = -1.0; static VkExtent2D s_hud_ext;
+    static int hud_ms = -1;
+    if (hud_ms < 0) { const char* e = getenv("PS3RECOMP_HUD_MS"); hud_ms = e ? atoi(e) : 100; }
+    const bool hud_only = !s_open && !notices && s_hud;
+    const bool reuse = hud_only && hud_ms > 0 && s_hud_built_t >= 0 && now - s_hud_built_t < hud_ms / 1000.0 &&
+                       s_hud_ext.width == ext.width && s_hud_ext.height == ext.height && ImGui::GetDrawData();
+    if (!reuse) {
+    s_hud_built_t = hud_only ? now : -1.0; s_hud_ext = ext;
     ImGuiIO& io = ImGui::GetIO();
     if (s_ev_n) {
         static SDL_Event ev[128];
@@ -2110,6 +2131,7 @@ extern "C" int vk_overlay_draw(VkCommandBuffer cmd, uint32_t index, VkImage imag
 
     /* Save a change made in the menu soon after it, not only when it closes. */
     if (s_dirty && now - s_dirty_t > 1.0) settings_save();
+    }   /* !reuse */
 
     VkImageMemoryBarrier b = {};
     b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;

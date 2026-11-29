@@ -123,6 +123,18 @@ static void host_path_mount(char* out, size_t cap, const char* guest)
         return;
     }
 
+    /* (Dead Souls) /dev_hdd1 is the system cache (cellSysCacheMount: /dev_hdd1/cache/<id>), not
+     * game data: it went into the game root, where the cache folder does not exist, so the
+     * checkpoint backup Dead Souls writes there (backup_0999.bin) was never written and "retry from
+     * the last checkpoint" hung reading it. PS3_HDD1_ROOT = the host folder /dev_hdd1 maps to. */
+    static const char* hdd1_root = nullptr; static std::atomic<int> hdd1_init = 0;
+    if (!hdd1_init) { hdd1_root = getenv("PS3_HDD1_ROOT"); hdd1_init = 1; }
+    if (hdd1_root && *hdd1_root && strncmp(guest, "/dev_hdd1/", 10) == 0) {
+        snprintf(out, cap, "%s/%s", hdd1_root, guest + 10);
+        for (char* p = out; *p; p++) if (*p == '\\') *p = '/';
+        return;
+    }
+
     /* /dev_flash is FIRMWARE, not game data — mapping it into the game root (the
      * old behaviour) makes every firmware lookup miss. YDKJ's FMOD asks for
      * /dev_flash/sys/external/flashMP3.pic and, on a miss, prints "mp3 failed to

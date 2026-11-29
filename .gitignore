@@ -1,4 +1,4 @@
-game
+/game
 work
 port/recompiled
 port/spu
@@ -14,3 +14,23 @@ kenzan.ini
 input.toml
 # debug scratch (decompiled game shaders)
 tools/vpdiff
+# generated or game-derived (traces, oracle data, the task's local store, decompiled/lifted game code),
+# compiled test binaries and edit backups: kept on disk, not in the repository
+tools/gs_task/out/*
+!tools/gs_task/out/dyn_fight/
+tools/gs_task/hle/data/
+tools/gs_task/hle/leaf_*.c
+tools/gs_task/hle/region_cmd.c
+tools/gs_task/hle/hle_test
+tools/decomp/map/
+tools/decomp/lifted_*.inc
+tools/decomp/bench_E1CDAC
+tools/decomp/bench_site_lifted
+tools/decomp/bench_site_native
+tools/decomp/bench_site_*.cpp
+!tools/decomp/bench_site.cpp
+tools/decomp/rsxcut/bench_dispatch
+tools/cri/order_test
+*.o
+*.bin
+*.before_*

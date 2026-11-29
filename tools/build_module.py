@@ -182,6 +182,12 @@ def linux_flags(group, port, tk, a, src=""):
         if group == "mod":
             defs += ['-DPS3_MODULE_KIT="%s"' % a.kit]
     f += pgo_flags(a, "linux")
+    if "zz_gs_native" in (src or ""):
+        # the generated gs_task region (tools/gs_task/gsnative.py) is one very large function: clang's
+        # vectorizers grow without bound on it (>10 min at -O1/-O2); without them -O2 takes ~3 min
+        f += ["-fno-slp-vectorize", "-fno-vectorize"]
+        if os.environ.get("GSN_OPT"):        # debugging builds of the region: e.g. GSN_OPT=-O0 (seconds)
+            f += [os.environ["GSN_OPT"]]
     if getattr(a, "xdata", None):
         f = ["-include", a.xdata] + f
         defs += ["-DPS3_MODULE_DATA_IMPORT=1"]

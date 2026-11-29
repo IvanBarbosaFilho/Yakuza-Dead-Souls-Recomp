@@ -561,6 +561,29 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
     static int s_mgt = -1;
     if (s_mgt < 0) s_mgt = getenv("KZ_MGTRACE") ? 1 : 0;
     const uint32_t mlr = (uint32_t)ctx->lr;
+    /* (Dead Souls) DS_HLETRACE=1: the first call of each (nid, caller) pair, with the time, the
+     * thread and the result -- what a title asks the system for at a given point (bring-up). */
+    { static int s_ht = -1; if (s_ht < 0) s_ht = getenv("DS_HLETRACE") ? 1 : 0;
+      if (s_ht) {
+        enum { HT_MAX = 8192 }; static uint64_t s_keys[HT_MAX]; static std::atomic<int> s_n{0};
+        static std::atomic<int> s_lock{0};
+        const uint64_t key = ((uint64_t)nid << 32) | mlr; int known = 0;
+        while (s_lock.exchange(1)) {}
+        const int n = s_n.load();
+        for (int i = 0; i < n; i++) if (s_keys[i] == key) { known = 1; break; }
+        if (!known && n < HT_MAX) { s_keys[n] = key; s_n.store(n + 1); }
+        s_lock.store(0);
+        if (!known) {
+          struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+          const uint64_t a3 = ctx->gpr[3], a4 = ctx->gpr[4], a5 = ctx->gpr[5];
+          ps3_hle_call_body(nid, ctx);
+          fprintf(stderr, "[hletrace] t=%ld.%03ld tid=%u lr=%08X nid=%08X (%08llX %08llX %08llX) -> %08llX\n",
+                  (long)ts.tv_sec, ts.tv_nsec / 1000000, (unsigned)ctx->thread_id, mlr, nid,
+                  (unsigned long long)a3, (unsigned long long)a4, (unsigned long long)a5,
+                  (unsigned long long)ctx->gpr[3]);
+          while (g_trampoline_fn) { void (*tf)(void*) = g_trampoline_fn; g_trampoline_fn = 0; tf((void*)ctx); }
+          return;
+        } } }
     if (s_mgt && mlr >= 0x02600000u && mlr < 0x04200000u) {
         static std::atomic<int> n{0};
         const int k = n++;

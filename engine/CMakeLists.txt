@@ -182,6 +182,12 @@ else()
 
     find_package(Threads REQUIRED)
     target_link_libraries(ps3recomp_runtime PRIVATE Threads::Threads)
+    # (Dead Souls) runtime/spu/cri_video_native.c: the CRI movies through libavcodec, when it is there
+    find_library(PS3_AVCODEC_LIB avcodec)
+    find_library(PS3_AVUTIL_LIB avutil)
+    if(PS3_AVCODEC_LIB AND PS3_AVUTIL_LIB)
+        target_link_libraries(ps3recomp_runtime PUBLIC ${PS3_AVCODEC_LIB} ${PS3_AVUTIL_LIB})
+    endif()
 endif()
 
 if(APPLE)

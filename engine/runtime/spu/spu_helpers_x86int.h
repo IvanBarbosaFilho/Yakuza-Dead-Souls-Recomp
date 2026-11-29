@@ -70,6 +70,13 @@ SPU__XI u128 spu__xi_ceqhi(u128 a, int32_t imm)  { return spu__xs(_mm_cmpeq_epi1
 SPU__XI u128 spu__xi_cgthi(u128 a, int32_t imm)  { return spu__xs(_mm_cmpgt_epi16(spu__xl(a), _mm_set1_epi16((short)imm))); }
 SPU__XI u128 spu__xi_clgthi(u128 a, int32_t imm) {
     return spu__xs(_mm_cmpgt_epi16(_mm_xor_si128(spu__xl(a), SPU__XI_U16BIAS), _mm_xor_si128(_mm_set1_epi16((short)imm), SPU__XI_U16BIAS))); }
+/* (Dead Souls, 2026-11-26) absdb / avgb: absdb was a 16-byte loop kept out of line, 8% of all
+ * samples in a Dead Souls fight (its SPURS task, image 5) */
+SPU__XI u128 spu__xi_absdb(u128 a, u128 b) {
+    const __m128i x = spu__xl(a), y = spu__xl(b);
+    return spu__xs(_mm_or_si128(_mm_subs_epu8(x, y), _mm_subs_epu8(y, x)));
+}
+SPU__XI u128 spu__xi_avgb(u128 a, u128 b)  { return spu__xs(_mm_avg_epu8(spu__xl(a), spu__xl(b))); }
 SPU__XI u128 spu__xi_ceqb(u128 a, u128 b)  { return spu__xs(_mm_cmpeq_epi8(spu__xl(a), spu__xl(b))); }
 SPU__XI u128 spu__xi_cgtb(u128 a, u128 b)  { return spu__xs(_mm_cmpgt_epi8(spu__xl(a), spu__xl(b))); }
 SPU__XI u128 spu__xi_clgtb(u128 a, u128 b) {
@@ -223,6 +230,8 @@ SPU__XI u128 spu__xi_cuflt(u128 a, int i8) {
 #define spu_ceqhi(...) spu__xi_ceqhi(__VA_ARGS__)
 #define spu_cgthi(...) spu__xi_cgthi(__VA_ARGS__)
 #define spu_clgthi(...) spu__xi_clgthi(__VA_ARGS__)
+#define spu_absdb(...) spu__xi_absdb(__VA_ARGS__)
+#define spu_avgb(...) spu__xi_avgb(__VA_ARGS__)
 #define spu_ceqb(...) spu__xi_ceqb(__VA_ARGS__)
 #define spu_cgtb(...) spu__xi_cgtb(__VA_ARGS__)
 #define spu_clgtb(...) spu__xi_clgtb(__VA_ARGS__)

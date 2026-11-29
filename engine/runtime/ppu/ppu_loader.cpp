@@ -4086,6 +4086,13 @@ extern "C" void lv2_syscall(ppu_context* ctx)
 extern "C" void kz_sp_add_nid(uint32_t nid, double dt) { kz_sp_add(0x80000000u | (nid & 0x7FFFFFFFu), dt); }
 extern "C" int kz_sp_enabled(void) { return kz_sp_on(); }
 extern "C" double kz_sp_clock(void) { return kz_sp_now(); }
+/* (Dead Souls) a guest busy-wait the lifted code times itself (the main thread's job wait at 0xC647C,
+ * lift/recompiled60 ppu_recomp_001.cpp ds_spin_*): a span on the PS3_FTRACE timeline as syscall 0xFFFF
+ * (ftrace_report.py: "game spin wait"), b = the guest pc of the loop */
+extern "C" __attribute__((visibility("default"))) void ps3_ft_game_wait(uint32_t tid, uint32_t pc, uint64_t t0, uint64_t t1)
+{
+    if (PS3_FT_ON() && t1 - t0 >= ps3_ft_min_ns()) ps3_ft_span(PS3_FT_SYSCALL, tid, 0xFFFFu, pc, t0, t1);
+}
 extern "C" void lv2_syscall_body(ppu_context* ctx)
 {
     /* One-shot: PPU_GUARD_EA=<hex> arms the page guard on that address without
@@ -5114,6 +5121,7 @@ extern "C" int ppu_run(uint32_t entry_opd, uint32_t stack_top)
     }
     fprintf(stderr, "[ppu] run: code 0x%08X, toc 0x%08X, sp 0x%08X\n", code, toc, stack_top);
     g_active_ctx = &ctx;
+    g_ppu_main_ctx = &ctx;   /* (Dead Souls) diagnostics: this run path too */
     ppu_resv_register(&ctx);   /* main/entry thread: join the reservation set too */
 #ifdef _WIN32
     /* PS3_STALL_MS (ppu_stall_host_where): the guest main thread's host thread */
@@ -5128,6 +5136,7 @@ extern "C" int ppu_run(uint32_t entry_opd, uint32_t stack_top)
     while (g_trampoline_fn) { void (*tf)(void*) = g_trampoline_fn; g_trampoline_fn = 0; tf(&ctx); }
     return 0;
 }
+
 
 /* Resolve the current HOST call stack to guest functions via the lifted
  * dispatch table and print it. Callable from C runtime modules (sys_timer's

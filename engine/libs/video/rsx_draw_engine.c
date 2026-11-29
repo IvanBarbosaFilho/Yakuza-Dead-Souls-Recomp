@@ -3631,9 +3631,10 @@ static void eng_vpgen_set(int id, int v) { (void)id; __atomic_store_n(&s_vpgen_o
  * its constants move. (Measured and dropped: one entry per ADDRESS -- the
  * city puts several programs at one address in turn -- and a 128-entry memo,
  * whose misses each cleared a cold 32 KB block: both slower than before.) */
-#define ENG_FP_MEMO_MAX 64u
+#define ENG_FP_MEMO_MAX 256u   /* (Dead Souls) 64 -> 256: the heavy map binds more than 64 programs a frame */
 static int s_fp_kpatch = -1;
-static u8 s_fp_hint[256];                       /* (kpatch) key hash -> slot + 1 */
+static u16 s_fp_hint[4096];                     /* key hash -> slot + 1 (kpatch, and (Dead Souls) the plain path) */
+#define ENG_FP_HINT(key) ((u32)(((key) * 0x9E3779B97F4A7C15ull) >> 52))
 static eng_fp_memo s_fp_memo[ENG_FP_MEMO_MAX];
 static u64 s_fp_key[ENG_FP_MEMO_MAX];           /* loc << 32 | off */
 static u32 s_fp_sz[ENG_FP_MEMO_MAX];            /* 0: unused */
@@ -3730,7 +3731,7 @@ static inline int eng_cmemo_on(void)
     }
     return s_cmemo_on;
 }
-#define ENG_FPC_SIZE 256u
+#define ENG_FPC_SIZE 4096u   /* (Dead Souls) 256 -> 4096: 39% of the heavy map's content lookups collided */
 typedef struct {
     u64 h; u32 size;                /* size 0: empty */
     u8* bytes;
@@ -3740,7 +3741,7 @@ typedef struct {
     u32 bcap;                       /* (track C) PS3_RSX_GROWBUF: bytes the `bytes` buffer holds */
 } eng_fpc_entry;
 static eng_fpc_entry s_fpc[ENG_FPC_SIZE];
-#define ENG_VPC_SIZE 128u
+#define ENG_VPC_SIZE 1024u   /* (Dead Souls) 128 -> 1024, the same collisions (47%) */
 typedef struct {
     u64 h; u32 instrs, cap;         /* instrs 0: empty; cap: instructions bytes holds */
     u8* bytes;
@@ -3949,7 +3950,7 @@ static const eng_fp_memo* eng_fp_current(void)
          * refreshed in place instead of taking another entry. First the entry
          * the address hit last, then every entry of the address exactly, then
          * a constant refresh of one of them. */
-        const u32 h = (u32)((key * 0x9E3779B97F4A7C15ull) >> 56);
+        const u32 h = ENG_FP_HINT(key);
         const u32 hs = s_fp_hint[h];
         const u32 first = (hs && hs <= s_fp_cap && s_fp_sz[hs - 1] && s_fp_key[hs - 1] == key) ? hs - 1u : ~0u;
         /* order: `first` exactly; the others exactly; `first` refreshed; the others refreshed */
@@ -3963,7 +3964,7 @@ static const eng_fp_memo* eng_fp_current(void)
                     const u8* uc = eng_guest_ptr(NULL, loc, off, m->size);
                     if (uc && (refresh ? eng_fp_kp_refresh(m, uc) : !memcmp(m->bytes, uc, m->size))) {
                         s_fp_use[i] = m->used = ++s_memo_clock;
-                        s_fp_hint[h] = (u8)(i + 1);
+                        s_fp_hint[h] = (u16)(i + 1);
                         ds_memo_hit[1]++;
                         return m;
                     }
@@ -3971,16 +3972,30 @@ static const eng_fp_memo* eng_fp_current(void)
                 if (only_first) break;
             }
         }
-    } else
+    } else {
+    /* (Dead Souls) the entry this address hit last first (a hash index): with 256 entries the
+     * scan below is only the fallback */
+    const u32 hh = ENG_FP_HINT(key), hs = s_fp_hint[hh];
+    if (hs && hs <= s_fp_cap && s_fp_sz[hs - 1] && s_fp_key[hs - 1] == key) {
+        eng_fp_memo* m = &s_fp_memo[hs - 1];
+        const u8* uc = eng_guest_ptr(NULL, loc, off, m->size);
+        if (uc && !memcmp(m->bytes, uc, m->size)) {
+            s_fp_use[hs - 1] = m->used = ++s_memo_clock;
+            ds_memo_hit[1]++;
+            return m;
+        }
+    }
     for (u32 i = 0; i < s_fp_cap; i++) {
         if (!s_fp_sz[i] || s_fp_key[i] != key) continue;
         eng_fp_memo* m = &s_fp_memo[i];
         const u8* uc = eng_guest_ptr(NULL, loc, off, m->size);
         if (uc && !memcmp(m->bytes, uc, m->size)) {
             s_fp_use[i] = m->used = ++s_memo_clock;
+            s_fp_hint[hh] = (u16)(i + 1);
             ds_memo_hit[1]++;
             return m;
         }
+    }
     }
     ds_memo_miss[1]++;
     const u8* uc = eng_guest_ptr(NULL, loc, off, 16);
@@ -4038,10 +4053,8 @@ static const eng_fp_memo* eng_fp_current(void)
             m->expand_cand = ce->expand_cand;
             s_fpc_hits++;
             m->kp_ok = 0; m->kp_n = 0;
-            if (s_fp_kpatch) {
-                eng_fp_kp_scan(m);
-                s_fp_hint[(u32)((key * 0x9E3779B97F4A7C15ull) >> 56)] = (u8)(v + 1);
-            }
+            s_fp_hint[ENG_FP_HINT(key)] = (u16)(v + 1);   /* (Dead Souls) the plain path's index too */
+            if (s_fp_kpatch) eng_fp_kp_scan(m);
             return m;
         }
     }
@@ -4085,10 +4098,8 @@ static const eng_fp_memo* eng_fp_current(void)
         s_fpc_misses++;
     }
     m->kp_ok = 0; m->kp_n = 0;
-    if (s_fp_kpatch) {
-        eng_fp_kp_scan(m);
-        s_fp_hint[(u32)((key * 0x9E3779B97F4A7C15ull) >> 56)] = (u8)(v + 1);
-    }
+    s_fp_hint[ENG_FP_HINT(key)] = (u16)(v + 1);   /* (Dead Souls) the plain path's index too */
+    if (s_fp_kpatch) eng_fp_kp_scan(m);
     return m;
 }
 
