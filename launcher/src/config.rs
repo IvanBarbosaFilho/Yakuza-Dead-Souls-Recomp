@@ -1,4 +1,4 @@
-//! The launcher's settings: kept in `kenzan.ini` (one `key=value` per line) next to `run.sh`,
+//! The launcher's settings: kept in `deadsouls.ini` (one `key=value` per line) next to `run.sh`,
 //! and handed to the game as the environment variables `run.sh` and the engine read.
 
 use std::collections::BTreeMap;
@@ -37,13 +37,12 @@ pub const MSAA_MODES: &[Choice] = &[
     Choice { value: "4", label: "4x" },
 ];
 pub const SHADOW_MODES: &[Choice] = &[
-    Choice { value: "0", label: "Original" },
-    Choice { value: "1", label: "High (2x map)" },
+    Choice { value: "1", label: "Original (PS3 size)" },
+    Choice { value: "2", label: "High (2x map)" },
 ];
 pub const FPS_MODES: &[Choice] = &[
     Choice { value: "30", label: "30 FPS (original)" },
     Choice { value: "60", label: "60 FPS (recommended)" },
-    Choice { value: "120", label: "120 FPS" },
 ];
 pub const RUMBLE_MODES: &[Choice] = &[
     Choice { value: "0", label: "Off" },
@@ -107,7 +106,7 @@ pub const PRESETS: &[Preset] = &[
         about: "For modest PCs: 720p, original shadows, 30 FPS.",
         apply: |s| {
             s.resolution = "720p".into();
-            s.shadows = "0".into();
+            s.shadows = "1".into();
             s.msaa = "off".into();
             s.aa = "fxaa".into();
             s.fps = "30".into();
@@ -115,7 +114,7 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         name: "Standard",
-        about: "The tested balance: 1080p, high shadows, 60 FPS.",
+        about: "The tested balance: 1080p, original shadows, 60 FPS.",
         apply: |s| {
             s.resolution = "1080p".into();
             s.shadows = "1".into();
@@ -129,7 +128,7 @@ pub const PRESETS: &[Preset] = &[
         about: "For powerful PCs: 1440p, high shadows, 2x MSAA, 60 FPS.",
         apply: |s| {
             s.resolution = "1440p".into();
-            s.shadows = "1".into();
+            s.shadows = "2".into();
             s.msaa = "2".into();
             s.aa = "smaa".into();
             s.fps = "60".into();
@@ -138,7 +137,7 @@ pub const PRESETS: &[Preset] = &[
 ];
 
 pub fn ini_path(root: &Path) -> PathBuf {
-    root.join("kenzan.ini")
+    root.join("deadsouls.ini")
 }
 
 impl Settings {
@@ -181,7 +180,7 @@ impl Settings {
 
     pub fn save(&self, root: &Path) -> std::io::Result<()> {
         let text = format!(
-            "# Ryu ga Gotoku Kenzan! PC port -- written by the launcher\n\
+            "# Yakuza: Dead Souls PC port -- written by the launcher\n\
              [graphics]\n\
              resolution={}\ndisplay_mode={}\npresent={}\naa={}\nmsaa={}\nshadows={}\nsharpen={:.2}\naniso={}\n\
              [performance]\n\

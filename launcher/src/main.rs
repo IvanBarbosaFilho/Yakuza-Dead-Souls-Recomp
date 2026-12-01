@@ -1,6 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-//! Kenzan launcher: the settings of the Ryu ga Gotoku Kenzan! PC port and its Play button.
-//! Settings live in kenzan.ini next to run.sh; Play runs run.sh with them as its environment.
+//! Dead Souls launcher: the settings of the Yakuza: Dead Souls PC port and its Play button
+//! (the Kenzan launcher, adapted). Settings live in deadsouls.ini next to run.sh; Play runs run.sh with them as its environment.
 
 mod art;
 mod checks;
@@ -9,6 +9,10 @@ mod controls;
 mod install;
 mod layout;
 mod shortcut;
+mod update;
+mod import;
+mod lang;
+mod verify;
 
 use art::*;
 use config::{Choice, Settings};
@@ -24,6 +28,7 @@ enum Tab {
     Performance,
     Controls,
     Install,
+    Mods,
     Log,
 }
 
@@ -44,14 +49,33 @@ struct App {
     st_game: checks::Status,
     st_port: checks::Status,
     st_saves: checks::Status,
+    st_lang: checks::Status,
     t0: Instant,
     disc_path: String,
     patch_path: String,
     job: Option<install::Shared>,
+    /// V1.0.3: the game-file check (verify.rs), and whether one is due when the running install ends
+    verify_job: Option<install::Shared>,
+    verify_after_install: bool,
     inp: controls::InputFile,
     capture: Option<usize>,
     capture_mods: egui::Modifiers,
     pads: Vec<String>,
+    /// the update check's answer (a newer release or none), while it runs
+    upd_rx: Option<std::sync::mpsc::Receiver<Option<update::Release>>>,
+    /// a newer release the player has not answered yet
+    upd: Option<update::Release>,
+    /// installing it: progress lines, the last one shown; "ERR: ..." / "DONE" end it
+    upd_job: Option<(std::sync::mpsc::Receiver<String>, String)>,
+    /// earlier installs of the game found around this port (import::find_near), when it has none
+    near: Vec<PathBuf>,
+    /// the Install tab's "Japanese original only (no translation)"
+    jp_only: bool,
+    /// a language job (convert / add the translation) and the language to switch to after it
+    lang_job: Option<install::Shared>,
+    lang_after: Option<lang::Lang>,
+    /// the Home page asks for the ISO (to separate the translation) or the translation archive
+    lang_ask: Option<lang::Lang>,
 }
 
 /// The project folder: the first ancestor of the launcher (or of the working directory) with run.sh.
@@ -111,6 +135,7 @@ impl App {
                 use eframe::glow::HasContext;
                 unsafe { gl.get_parameter_string(eframe::glow::RENDERER) }
             })
+            .or_else(|| cc.wgpu_render_state.as_ref().map(|rs| rs.adapter.get_info().name))
             .map(|r| r.split(" (").next().unwrap_or(&r).trim().to_string())
             .unwrap_or_else(|| "Unknown GPU".into());
         let lay = layout::Layout::detect(find_root());
@@ -121,6 +146,7 @@ impl App {
             st_game: checks::game(&root),
             st_port: checks::port(&lay, &s.fps),
             st_saves: checks::saves(&lay),
+            st_lang: checks::language(&lay),
             lay,
             root,
             saved: s.clone(),
@@ -138,11 +164,44 @@ impl App {
             disc_path: String::new(),
             patch_path: String::new(),
             job: None,
+            verify_job: None,
+            verify_after_install: false,
             inp: controls::InputFile::load(&lay_input),
             capture: None,
             capture_mods: egui::Modifiers::default(),
             pads: controls::detected(&lay_log),
+            upd_rx: None,
+            upd: None,
+            upd_job: None,
+            near: vec![],
+            jp_only: false,
+            lang_job: None,
+            lang_after: None,
+            lang_ask: None,
         };
+        if let Some(m) = lang::recover(&app.root) {
+            app.flash(&m);
+            app.recheck();
+        }
+        // no game here, but an earlier version of the port has one nearby: offer it (Install tab)
+        if false && !app.st_game.ok {
+            app.near = import::find_near(&app.lay.data);
+            if !app.near.is_empty() {
+                app.tab = Tab::Install;
+            }
+        }
+        // a newer release on GitHub (the bundles only: a checkout updates with git)
+        if app.lay.app.is_some() {
+            update::cleanup();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let skip = update::skipped(&app.lay.data);
+            let japanese = lang::jp_ready(&app.lay);   // the Japanese edition updates to itself
+            std::thread::spawn(move || {
+                let r = update::check(japanese).ok().flatten().filter(|r| r.tag != skip);
+                let _ = tx.send(r);
+            });
+            app.upd_rx = Some(rx);
+        }
         app.reload_log();
         if let Some(m) = shortcut::ensure(&app.lay.data) {
             app.flash(&m);
@@ -150,11 +209,134 @@ impl App {
         app
     }
 
+    /// The "new version" window: Update now / Later / Skip this version, then the install's progress.
+    fn update_window(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.upd_rx {
+            if let Ok(r) = rx.try_recv() {
+                self.upd = r;
+                self.upd_rx = None;
+            }
+        }
+        if let Some((rx, last)) = &mut self.upd_job {
+            while let Ok(m) = rx.try_recv() {
+                *last = m;
+            }
+            if last == "DONE" {
+                std::process::exit(0);
+            }
+        }
+        let Some(r) = self.upd.clone() else { return };
+        if self.game.is_some() {
+            return;
+        }
+        let mut close = false;
+        egui::Window::new(RichText::new("Update available").font(title(22.0)).color(GOLD))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(520.0)
+            .show(ctx, |ui| {
+                ui.label(RichText::new(format!("{} is out. You have v{}.", if r.name.is_empty() { &r.tag } else { &r.name }, update::current()))
+                    .color(TEXT).size(15.5));
+                ui.label(RichText::new("Your game, saves, settings, controls and mods are kept.").color(MUTED).size(13.5));
+                if !r.notes.is_empty() {
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                        ui.label(RichText::new(&r.notes).color(TEXT).size(13.5));
+                    });
+                }
+                ui.add_space(8.0);
+                if let Some((_, last)) = &self.upd_job {
+                    if let Some(e) = last.strip_prefix("ERR: ") {
+                        ui.label(RichText::new(e).color(Color32::from_rgb(0xE0, 0x70, 0x60)));
+                        ui.horizontal(|ui| {
+                            if ui.button("Try again").clicked() {
+                                self.upd_job = None;
+                            }
+                            if ui.button("Open the releases page").clicked() {
+                                open_url(update::RELEASES);
+                            }
+                            if ui.button("Close").clicked() {
+                                close = true;
+                            }
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(RichText::new(last.as_str()).color(TEXT));
+                        });
+                    }
+                    return;
+                }
+                ui.horizontal(|ui| {
+                    let b = egui::Button::new(RichText::new("Update now").color(Color32::WHITE)).fill(CRIMSON).stroke(Stroke::new(1.0, GOLD));
+                    if ui.add(b).clicked() {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let rel = r.clone();
+                        std::thread::spawn(move || {
+                            let res = update::install(&rel, &tx);
+                            let _ = tx.send(match res { Ok(()) => "DONE".into(), Err(e) => format!("ERR: {e}") });
+                        });
+                        self.upd_job = Some((rx, "Starting the download…".into()));
+                    }
+                    if ui.button("Later").clicked() {
+                        close = true;
+                    }
+                    if ui.button("Skip this version").clicked() {
+                        update::skip(&self.lay.data, &r.tag);
+                        close = true;
+                    }
+                });
+            });
+        if close {
+            self.upd = None;
+            self.upd_job = None;
+        }
+    }
+
     fn recheck(&mut self) {
         self.st_game = checks::game(&self.root);
         self.st_port = checks::port(&self.lay, &self.s.fps);
         self.st_saves = checks::saves(&self.lay);
+        self.st_lang = checks::language(&self.lay);
         self.checks_at = Some(Instant::now());
+    }
+
+    /// A language job that ended: switch to the language it prepared.
+    fn poll_lang(&mut self) {
+        let Some(job) = self.lang_job.clone() else { return };
+        let (done, ok) = job.lock().map(|g| (g.done, g.error.is_none())).unwrap_or((false, false));
+        if !done || self.lang_after.is_none() {
+            return;
+        }
+        let to = self.lang_after.take().unwrap();
+        if !ok {
+            self.recheck();
+            return;
+        }
+        self.lang_ask = None;
+        self.switch_lang(to);
+    }
+
+    /// Switch to `to`, asking first for what it still needs (the ISO, the translation).
+    fn switch_lang(&mut self, to: lang::Lang) {
+        let data = self.root.clone();
+        match to {
+            lang::Lang::Jp if !lang::japanese_game_ready(&data) => {
+                self.lang_ask = Some(lang::Lang::Jp);   // the ISO, to take the disc's files back
+                return;
+            }
+            lang::Lang::En if !lang::english_ready(&data) => {
+                self.lang_ask = Some(lang::Lang::En);   // the translation archive
+                return;
+            }
+            _ => {}
+        }
+        match lang::set(&data, to) {
+            Ok(()) => self.flash(if to == lang::Lang::Jp { "The game will start in Japanese." } else { "The game will start in English." }),
+            Err(e) => self.flash(&format!("Could not save the language: {e}")),
+        }
+        self.recheck();
     }
 
     fn save(&mut self) {
@@ -203,7 +385,7 @@ impl App {
                 });
                 self.game = None;
                 self.lay.archive_logs();
-                // the in-game menu may have changed kenzan.ini (its Frame rate row)
+                // the in-game menu may have changed deadsouls.ini (its Frame rate row)
                 let disk = Settings::load(&self.root);
                 if disk != self.saved {
                     self.saved = disk.clone();
@@ -246,10 +428,10 @@ fn style(ctx: &egui::Context) {
     v.widgets.inactive.weak_bg_fill = FIELD;
     v.widgets.inactive.bg_fill = FIELD;
     v.widgets.inactive.bg_stroke = Stroke::new(1.0, LINE);
-    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x3A, 0x2C, 0x27);
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x3A, 0x28, 0x28);
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, GOLD_DIM);
     v.widgets.active.weak_bg_fill = CRIMSON;
-    v.widgets.open.weak_bg_fill = Color32::from_rgb(0x3A, 0x2C, 0x27);
+    v.widgets.open.weak_bg_fill = Color32::from_rgb(0x3A, 0x28, 0x28);
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
     v.slider_trailing_fill = true;
     ctx.set_visuals(v);
@@ -292,7 +474,7 @@ fn combo(ui: &mut egui::Ui, id: &str, list: &[Choice], value: &mut String) {
 fn chip(ui: &mut egui::Ui, st: &checks::Status) {
     let (mark, col) = if st.ok { ("✔", GOLD) } else { ("✖", BAD) };
     egui::Frame::new()
-        .fill(Color32::from_rgba_unmultiplied(0x10, 0x08, 0x08, 200))
+        .fill(Color32::from_rgba_unmultiplied(0x0A, 0x05, 0x05, 215))
         .stroke(Stroke::new(1.0, col))
         .corner_radius(CornerRadius::same(12))
         .inner_margin(egui::Margin::symmetric(12, 4))
@@ -304,6 +486,8 @@ fn chip(ui: &mut egui::Ui, st: &checks::Status) {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_game();
+        self.poll_lang();
+        self.update_window(ctx);
         // the embers move: ~30 redraws a second while the window is shown
         ctx.request_repaint_after(Duration::from_millis(33));
         if self.checks_at.map(|t| t.elapsed() > Duration::from_secs(5)).unwrap_or(true) && self.game.is_none() {
@@ -336,8 +520,8 @@ impl eframe::App for App {
         egui::TopBottomPanel::bottom("tabs")
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(0x0E, 0x0A, 0x09))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(0x5A, 0x16, 0x14)))
+                    .fill(Color32::from_rgb(0x0B, 0x07, 0x07))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(0x5A, 0x0E, 0x0C)))
                     .inner_margin(egui::Margin::symmetric(22, 6)),
             )
             .show(ctx, |ui| {
@@ -347,7 +531,7 @@ impl eframe::App for App {
                         (Tab::Graphics, "Graphics"),
                         (Tab::Performance, "Performance"),
                         (Tab::Controls, "Controls"),
-                        (Tab::Install, "Install"),
+                        (Tab::Mods, "Mods"),
                         (Tab::Log, "Log"),
                     ] {
                         if tab(ui, name, self.tab == tb).clicked() {
@@ -363,7 +547,9 @@ impl eframe::App for App {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(if app_bundle() { "v0.1 · Linux · AppImage" } else { "v0.1 · Linux · dev" }).color(MUTED).size(13.0));
+                        ui.label(RichText::new(format!("v{} · {}", update::VERSION,
+                            if cfg!(windows) { "Windows" } else if app_bundle() { "Linux · AppImage" } else { "Linux · dev" }))
+                            .color(MUTED).size(13.0));
                     });
                 });
             });
@@ -394,6 +580,9 @@ impl eframe::App for App {
                         chip(ui, &self.st_saves);
                         chip(ui, &self.st_port);
                         chip(ui, &self.st_game);
+                        if let Some((false, why)) = verify::last_result(&self.root) {
+                            chip(ui, &checks::Status { ok: false, text: format!("Game files: {} (Install tab)", why.split(':').next().unwrap_or("damaged")) });
+                        }
                         ui.add_space(14.0);
                         if let Some(m) = &self.last_exit {
                             ui.label(RichText::new(m).color(MUTED).size(13.5));
@@ -404,9 +593,9 @@ impl eframe::App for App {
                             self.play();
                         }
                         ui.add_space(16.0);
-                        ui.label(RichText::new("RYU GA GOTOKU KENZAN!").font(title(17.0)).color(GOLD));
-                        ui.label(RichText::new("見参!").font(title(92.0)).color(TEXT));
-                        ui.label(RichText::new("龍が如く").font(title(26.0)).color(GOLD));
+                        ui.label(RichText::new("龍が如く OF THE END").font(title(16.0)).color(GOLD));
+                        ui.label(RichText::new("— DEAD SOULS —").font(title(26.0)).color(TEXT));
+                        ui.label(RichText::new("YAKUZA").font(title(68.0)).color(CRIMSON_HI));
                     });
                 });
             });
@@ -415,11 +604,12 @@ impl eframe::App for App {
             .frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin { left: 36, right: 30, top: 26, bottom: 10 }))
             .show(ctx, |ui| {
                 let (title_txt, sub) = match self.tab {
-                    Tab::Home => ("Home", "Unofficial PC port of Ryu ga Gotoku Kenzan! (PS3). The game files are your own."),
-                    Tab::Graphics => ("Graphics", "Saved to kenzan.ini. Takes effect the next time the game starts."),
+                    Tab::Home => ("Home", "Unofficial PC port of Yakuza: Dead Souls (PS3, BLUS30826). The game files are your own."),
+                    Tab::Graphics => ("Graphics", "Saved to deadsouls.ini. Takes effect the next time the game starts."),
                     Tab::Performance => ("Performance", "Frame rate and presets for every kind of PC."),
                     Tab::Controls => ("Controls", "Keyboard, mouse and controller. Same file as the Controls page of the in-game menu (F2)."),
                     Tab::Install => ("Install", "Builds the game from your ISO and the community English translation."),
+                    Tab::Mods => ("Mods", "Files that replace the game's while you play. Your game files are never changed."),
                     Tab::Log => ("Log", "The last session. If something goes wrong, send this text."),
                 };
                 ui.horizontal(|ui| {
@@ -461,6 +651,7 @@ impl eframe::App for App {
                         Tab::Performance => performance(ui, &mut self.s),
                         Tab::Controls => controls_tab(ui, self),
                         Tab::Install => install_tab(ui, self),
+                        Tab::Mods => mods_tab(ui, self),
                         Tab::Log => log(ui, self),
                     }
                     ui.add_space(16.0);
@@ -482,9 +673,6 @@ fn home(ui: &mut egui::Ui, app: &mut App) {
         status_line(ui, &app.st_game);
         status_line(ui, &app.st_port);
         status_line(ui, &app.st_saves);
-        if !app.st_game.ok && ui.link(RichText::new("Install the game →").size(15.0)).clicked() {
-            app.tab = Tab::Install;
-        }
         if let Some(when) = last_session(&app.lay) {
             ui.add_space(2.0);
             ui.label(RichText::new(format!("Last session: {when}")).color(MUTED).size(14.0));
@@ -509,6 +697,87 @@ fn home(ui: &mut egui::Ui, app: &mut App) {
         ui.add_space(4.0);
         if ui.link(RichText::new("Adjust in Graphics →").size(14.5)).clicked() {
             app.tab = Tab::Graphics;
+        }
+    });
+}
+
+/// Home's Language card: the current language and one button to the other.
+fn language_card(ui: &mut egui::Ui, app: &mut App) {
+    if !app.st_game.ok {
+        return;
+    }
+    let running = app.lang_job.as_ref().map(|j| j.lock().map(|g| !g.done).unwrap_or(false)).unwrap_or(false)
+        || app.game.is_some();
+    let cur = lang::get(&app.root);
+    section(ui, "Language");
+    card(ui, |ui| {
+        status_line(ui, &app.st_lang);
+        let other = if cur == lang::Lang::Jp { lang::Lang::En } else { lang::Lang::Jp };
+        // the normal edition has no Japanese files: the Japanese edition is a separate download
+        let edition = other != lang::Lang::Jp || lang::jp_ready(&app.lay);
+        ui.horizontal(|ui| {
+            let label = if other == lang::Lang::Jp { "Switch to Japanese" } else { "Switch to English" };
+            if ui.add_enabled(!running && edition, egui::Button::new(RichText::new(label).size(15.0))).clicked() {
+                app.switch_lang(other);
+            }
+        });
+        if !edition {
+            ui.label(RichText::new(format!("Japanese needs the Japanese edition of the port ({}). Your game, \
+                saves and settings stay as they are: download it, put it in place of this one, and switch here.",
+                update::asset(true))).color(MUTED).size(13.5));
+            if ui.link(RichText::new("Open the releases page →").size(14.0)).clicked() {
+                open_url(update::RELEASES);
+            }
+        }
+        ui.label(RichText::new("Your saves work in both languages.").color(MUTED).size(13.5));
+        match app.lang_ask {
+            Some(lang::Lang::Jp) => {
+                ui.add_space(6.0);
+                ui.label(RichText::new("This installation has the translation inside the game's files (an earlier version of the \
+                    port installed it so). To play in Japanese, the 1040 files it replaced are read back from your ISO once \
+                    (about 4.4 GB); the translation is kept beside the game, and switching is instant from then on.")
+                    .color(TEXT).size(14.0));
+                path_row(ui, "Game (ISO or folder)", "The same BLJM60064 disc the game was installed from.", &mut app.disc_path, &["iso", "ISO"], !running);
+                let ok = !running && !app.disc_path.trim().is_empty();
+                if ui.add_enabled(ok, egui::Button::new(RichText::new("Separate the translation").size(15.0))).clicked() {
+                    let p: install::Shared = Default::default();
+                    let (data, disc, job) = (app.root.clone(), PathBuf::from(app.disc_path.trim()), p.clone());
+                    std::thread::spawn(move || lang::convert(data, disc, job));
+                    app.lang_job = Some(p);
+                    app.lang_after = Some(lang::Lang::Jp);
+                }
+            }
+            Some(lang::Lang::En) => {
+                ui.add_space(6.0);
+                ui.label(RichText::new("The game was installed without the translation. Point to the community English \
+                    translation (the same archive the Install page asks for) to add it.").color(TEXT).size(14.0));
+                path_row(ui, "English translation", "The patch archive (.7z or .zip), or its folder with USRDIR and PARAM.SFO.", &mut app.patch_path, &["7z", "zip", "rar"], !running);
+                let ok = !running && !app.patch_path.trim().is_empty();
+                if ui.add_enabled(ok, egui::Button::new(RichText::new("Add the translation").size(15.0))).clicked() {
+                    let p: install::Shared = Default::default();
+                    let (data, patch, job) = (app.root.clone(), PathBuf::from(app.patch_path.trim()), p.clone());
+                    std::thread::spawn(move || lang::add_translation(data, patch, job));
+                    app.lang_job = Some(p);
+                    app.lang_after = Some(lang::Lang::En);
+                }
+            }
+            None => {}
+        }
+        if let Some(job) = app.lang_job.clone() {
+            if let Ok(g) = job.lock() {
+                if !g.done || g.error.is_some() {
+                    ui.add_space(6.0);
+                    ui.add(egui::ProgressBar::new(g.frac).fill(if g.error.is_some() { BAD } else { CRIMSON }).desired_height(18.0)
+                        .text(RichText::new(format!("{:.0}%", g.frac * 100.0)).color(Color32::WHITE)));
+                    ui.label(RichText::new(&g.step).size(14.5).color(if g.error.is_some() { BAD } else { TEXT }));
+                    if let Some(e) = &g.error {
+                        ui.label(RichText::new(format!("Error: {e}")).color(BAD));
+                    }
+                    if !g.done {
+                        ui.label(RichText::new("Do not close the launcher meanwhile.").color(GOLD).size(13.5));
+                    }
+                }
+            }
         }
     });
 }
@@ -552,7 +821,7 @@ fn graphics(ui: &mut egui::Ui, s: &mut Settings) {
 fn performance(ui: &mut egui::Ui, s: &mut Settings) {
     section(ui, "Frame rate");
     card(ui, |ui| {
-        row(ui, "FPS", "60 is recommended. 120 needs a powerful PC.", |ui| {
+        row(ui, "FPS", "60 is recommended (the community 60 FPS patch). 30 is the game as shipped.", |ui| {
             combo(ui, "fps", config::FPS_MODES, &mut s.fps)
         });
         if s.fps == "120" {
@@ -733,14 +1002,60 @@ fn install_tab(ui: &mut egui::Ui, app: &mut App) {
             ui.label(RichText::new("The game is already installed. Installing again keeps the current copy as game.old-….").color(MUTED).size(14.0));
         }
     });
+    // already installed by an earlier version of the port: use it instead of installing again
+    if !app.st_game.ok {
+        section(ui, "Already installed?");
+        let mut picked: Option<PathBuf> = None;
+        card(ui, |ui| {
+            if app.near.is_empty() {
+                ui.label(RichText::new("If an earlier version of the port installed the game, point to its folder: \
+                    the game (and its saves, settings and mods) are used as they are, nothing is installed again.")
+                    .color(MUTED).size(14.0));
+            } else {
+                for p in app.near.clone() {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("Found: {}", p.display())).color(TEXT).size(14.5));
+                        if ui.add_enabled(!running, egui::Button::new("Use this one")).clicked() {
+                            picked = Some(p.clone());
+                        }
+                    });
+                }
+                ui.label(RichText::new("Its game, saves, settings and mods are brought here; nothing is installed again.")
+                    .color(MUTED).size(13.5));
+            }
+            ui.add_space(4.0);
+            if ui.add_enabled(!running, egui::Button::new("Use an existing installation…")).clicked() {
+                if let Some(f) = rfd::FileDialog::new().pick_folder() {
+                    picked = Some(f);
+                }
+            }
+        });
+        if let Some(p) = picked {
+            match import::import(&p, &app.lay.data) {
+                Ok(m) => {
+                    app.flash(&m);
+                    app.near.clear();
+                    app.checks_at = None;
+                    app.recheck();
+                }
+                Err(e) => app.flash(&e),
+            }
+        }
+    }
     section(ui, "Files");
     card(ui, |ui| {
         path_row(ui, "Game (ISO or folder)", "Your copy of the BLJM60064 disc: the .iso file, or a folder with PS3_GAME.", &mut app.disc_path, &["iso", "ISO"], !running);
-        path_row(ui, "English translation", "The community patch archive (.7z or .zip), or the extracted folder with USRDIR and PARAM.SFO.", &mut app.patch_path, &["7z", "zip", "rar"], !running);
+        path_row(ui, "English translation", "The community patch archive (.7z or .zip), or the extracted folder with USRDIR and PARAM.SFO.", &mut app.patch_path, &["7z", "zip", "rar"], !running && !app.jp_only);
+        // the normal edition has no Japanese files: a Japanese-only install could not be played
+        if lang::jp_ready(&app.lay) {
+            ui.checkbox(&mut app.jp_only, RichText::new("Japanese original only (no translation; it can be added later from Home)").size(14.5));
+        } else {
+            app.jp_only = false;
+        }
         ui.label(RichText::new("The port includes neither the game nor the translation. Translation: majDima, Arcodeaus, jurxd, PauseForTheCat, TheEdgyNerd and contributors.").color(MUTED).size(13.0));
     });
     ui.add_space(12.0);
-    let ready = !running && !app.disc_path.trim().is_empty() && !app.patch_path.trim().is_empty();
+    let ready = !running && !app.disc_path.trim().is_empty() && (app.jp_only || !app.patch_path.trim().is_empty());
     ui.horizontal(|ui| {
         let b = egui::Button::new(RichText::new("INSTALL").font(title(18.0)).color(if ready { Color32::WHITE } else { MUTED }))
             .fill(if ready { CRIMSON } else { FIELD })
@@ -748,10 +1063,12 @@ fn install_tab(ui: &mut egui::Ui, app: &mut App) {
             .min_size(Vec2::new(160.0, 42.0));
         if ui.add_enabled(ready, b).clicked() {
             let shared: install::Shared = Default::default();
-            let (root, disc, patch) = (app.root.clone(), PathBuf::from(app.disc_path.trim()), PathBuf::from(app.patch_path.trim()));
+            let (root, disc) = (app.root.clone(), PathBuf::from(app.disc_path.trim()));
+            let patch = (!app.jp_only).then(|| PathBuf::from(app.patch_path.trim()));
             let job = shared.clone();
             std::thread::spawn(move || install::run(root, disc, patch, job));
             app.job = Some(shared);
+            app.verify_after_install = true;   /* the files checked as soon as it ends well */
         }
         if running {
             ui.label(RichText::new("Do not close the launcher while installing.").color(GOLD));
@@ -766,7 +1083,7 @@ fn install_tab(ui: &mut egui::Ui, app: &mut App) {
             if let Some(e) = &g.error {
                 ui.label(RichText::new(format!("Error: {e}")).color(BAD));
             }
-            egui::Frame::new().fill(Color32::from_rgb(0x0E, 0x0A, 0x09)).stroke(Stroke::new(1.0, LINE))
+            egui::Frame::new().fill(Color32::from_rgb(0x0B, 0x07, 0x07)).stroke(Stroke::new(1.0, LINE))
                 .corner_radius(CornerRadius::same(6)).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     for l in g.log.iter().rev().take(12).rev() {
@@ -775,9 +1092,211 @@ fn install_tab(ui: &mut egui::Ui, app: &mut App) {
                 });
             if g.done {
                 app.checks_at = None;   // re-check the game on the next frame
+                if app.verify_after_install && g.error.is_none() {
+                    app.verify_after_install = false;
+                    start_verify(app);
+                }
             }
         }
     }
+    verify_section(ui, app);
+}
+
+/// V1.0.3: start the game-file check (verify.rs) on its own thread.
+fn start_verify(app: &mut App) {
+    let p: install::Shared = Default::default();
+    let (data, job) = (app.root.clone(), p.clone());
+    std::thread::spawn(move || verify::run(data, job));
+    app.verify_job = Some(p);
+}
+
+/// The Install tab's "Game files" card: the button, the progress, what is wrong.
+fn verify_section(ui: &mut egui::Ui, app: &mut App) {
+    let running = app.verify_job.as_ref().map(|j| j.lock().map(|g| !g.done).unwrap_or(false)).unwrap_or(false);
+    ui.add_space(10.0);
+    section(ui, "Game files");
+    card(ui, |ui| {
+        ui.label(RichText::new("Compares every file of the installed game with the disc's. A damaged dump or extraction \
+            can make the game hang while loading (a loud looping sound, a black screen).").color(MUTED).size(14.0));
+        ui.add_space(6.0);
+        let b = egui::Button::new(RichText::new(if running { "Checking…" } else { "Verify game files" }).color(Color32::WHITE))
+            .fill(CRIMSON).stroke(Stroke::new(1.0, GOLD));
+        if ui.add_enabled(!running && app.st_game.ok, b).clicked() {
+            start_verify(app);
+        }
+    });
+    if let Some(job) = app.verify_job.clone() {
+        if let Ok(g) = job.lock() {
+            ui.add_space(8.0);
+            let bad = g.error.is_some();
+            ui.add(egui::ProgressBar::new(g.frac).fill(if bad { BAD } else { CRIMSON }).desired_height(20.0)
+                .text(RichText::new(format!("{:.0}%", g.frac * 100.0)).color(Color32::WHITE)));
+            ui.label(RichText::new(&g.step).font(title(15.0)).color(if bad { BAD } else if g.done { GOLD } else { TEXT }));
+            if g.done && bad {
+                egui::Frame::new().fill(Color32::from_rgb(0x0B, 0x07, 0x07)).stroke(Stroke::new(1.0, LINE))
+                    .corner_radius(CornerRadius::same(6)).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        for l in g.log.iter().filter(|l| l.contains(": ")).take(12) {
+                            ui.label(RichText::new(l).monospace().size(12.5).color(MUTED));
+                        }
+                    });
+            }
+            if g.done {
+                app.checks_at = None;   // the Home page's warning follows the new result
+            }
+        }
+    }
+}
+
+/// One mod folder in the mods folder: on unless its name starts with '_'.
+struct ModEntry {
+    dir: PathBuf,
+    name: String,
+    on: bool,
+    files: usize,
+    note: Option<String>,
+}
+
+fn list_mods(root: &Path) -> Vec<ModEntry> {
+    fn count(d: &Path, note: &mut Option<String>) -> usize {
+        let mut n = 0;
+        if let Ok(rd) = std::fs::read_dir(d) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    n += count(&p, note);
+                } else {
+                    let low = p.file_name().map(|f| f.to_string_lossy().to_lowercase()).unwrap_or_default();
+                    if low.ends_with(".txt") || low.ends_with(".md") {
+                        if note.is_none() {
+                            *note = std::fs::read_to_string(&p).ok().map(|t| t.trim().chars().take(400).collect());
+                        }
+                    } else {
+                        n += 1;
+                    }
+                }
+            }
+        }
+        n
+    }
+    let mut v = vec![];
+    if let Ok(rd) = std::fs::read_dir(root) {
+        for e in rd.flatten() {
+            let p = e.path();
+            let fname = e.file_name().to_string_lossy().to_string();
+            if !p.is_dir() || fname.starts_with('.') {
+                continue;
+            }
+            let mut note = None;
+            let files = count(&p, &mut note);
+            v.push(ModEntry { on: !fname.starts_with('_'), name: fname.trim_start_matches('_').to_string(), dir: p, files, note });
+        }
+    }
+    v.sort_by_key(|m| m.name.to_lowercase());
+    v
+}
+
+/// A mod zip unpacked into its own folder of the mods folder, named after the zip.
+fn add_mod_zip(root: &Path, zip: &Path) -> Result<String, String> {
+    let stem = zip.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "mod".into());
+    let name: String = stem.chars().map(|c| if c.is_alphanumeric() || " _-.()".contains(c) { c } else { '_' }).collect();
+    let name = name.trim_start_matches(['_', '.']).trim().to_string();
+    let dest = root.join(&name);
+    if dest.exists() || root.join(format!("_{name}")).exists() {
+        return Err(format!("\"{name}\" is already in the mods folder."));
+    }
+    let tmp = root.join(format!(".adding-{name}"));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let sz = install::seven_zip()?;
+    let mut c = Command::new(sz);
+    c.arg("x").arg("-y").arg(format!("-o{}", tmp.display())).arg(zip);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
+    let st = c.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().map_err(|e| e.to_string())?;
+    if !st.success() {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err("The zip could not be unpacked.".into());
+    }
+    // a zip that holds one folder with everything in it: use that folder
+    let inner: Vec<_> = std::fs::read_dir(&tmp).map_err(|e| e.to_string())?.flatten().collect();
+    let src = if inner.len() == 1 && inner[0].path().is_dir() { inner[0].path() } else { tmp.clone() };
+    std::fs::rename(&src, &dest).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(name)
+}
+
+fn mods_tab(ui: &mut egui::Ui, app: &mut App) {
+    let root = app.lay.mods();
+    let _ = std::fs::create_dir_all(&root);
+    ui.label(
+        RichText::new(
+            "Each mod is a folder here. Its files take the place of the game's files with the same name \
+             (or the same path under USRDIR, e.g. bin/shader/sh_iori_ps3.par) every time the game starts. \
+             Nothing is copied over the game, so turning a mod off is enough to undo it.",
+        )
+        .color(MUTED)
+        .size(14.0),
+    );
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        if ui.button("Add mod (.zip)…").clicked() {
+            if let Some(z) = rfd::FileDialog::new().add_filter("Mod archive", &["zip", "7z", "rar"]).pick_file() {
+                match add_mod_zip(&root, &z) {
+                    Ok(n) => app.flash(&format!("Added \"{n}\". It is used the next time the game starts.")),
+                    Err(e) => app.flash(&e),
+                }
+            }
+        }
+        if ui.button("Open mods folder").clicked() {
+            let _ = Command::new(if cfg!(windows) { "explorer" } else { "xdg-open" }).arg(&root).spawn();
+        }
+    });
+    ui.add_space(10.0);
+    let mods = list_mods(&root);
+    if mods.is_empty() {
+        ui.label(RichText::new("No mods yet.").color(MUTED).size(14.5));
+        return;
+    }
+    for m in mods {
+        egui::Frame::new()
+            .fill(FIELD)
+            .stroke(Stroke::new(1.0, LINE))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let mut on = m.on;
+                    if ui.checkbox(&mut on, RichText::new(&m.name).color(TEXT).size(15.5)).changed() {
+                        let parent = m.dir.parent().unwrap_or(&root).to_path_buf();
+                        let to = parent.join(if on { m.name.clone() } else { format!("_{}", m.name) });
+                        if let Err(e) = std::fs::rename(&m.dir, &to) {
+                            app.flash(&format!("Could not switch it: {e}"));
+                        }
+                    }
+                    ui.label(RichText::new(format!("{} file(s)", m.files)).color(MUTED).size(13.5));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Open").clicked() {
+                            let _ = Command::new(if cfg!(windows) { "explorer" } else { "xdg-open" }).arg(&m.dir).spawn();
+                        }
+                    });
+                });
+                if let Some(n) = &m.note {
+                    ui.label(RichText::new(n).color(MUTED).size(13.0));
+                }
+            });
+        ui.add_space(6.0);
+    }
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new("Which files a mod changed is written at the top of the Log tab after a session ([mods] lines).")
+            .color(MUTED)
+            .size(13.0),
+    );
 }
 
 fn log(ui: &mut egui::Ui, app: &mut App) {
@@ -798,7 +1317,7 @@ fn log(ui: &mut egui::Ui, app: &mut App) {
     });
     ui.add_space(6.0);
     egui::Frame::new()
-        .fill(Color32::from_rgb(0x0E, 0x0A, 0x09))
+        .fill(Color32::from_rgb(0x0B, 0x07, 0x07))
         .stroke(Stroke::new(1.0, LINE))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(egui::Margin::same(12))
@@ -834,11 +1353,58 @@ fn main() -> eframe::Result {
         println!("game exited: {st}");
         std::process::exit(if st.success() { 0 } else { 1 });
     }
+    if a.len() >= 2 && a[1] == "--verify" {
+        // V1.0.3: the game-file check without the window: --verify [<data folder>] (default: this
+        // install's). Prints the result; exit 0 = intact, 1 = damaged/missing files.
+        let data = a.get(2).map(PathBuf::from).unwrap_or_else(find_root);
+        let p: install::Shared = Default::default();
+        verify::run(data, p.clone());
+        let g = p.lock().unwrap();
+        for l in &g.log {
+            println!("{l}");
+        }
+        std::process::exit(if g.error.is_none() { 0 } else { 1 });
+    }
+    if a.len() == 2 && a[1] == "--self-update" {
+        // the Update button's own path, without the window (tests: under Wine for the Windows
+        // half): KZ_UPDATE_AS=<older version> to be offered the current release, KZ_UPDATE_NO_START=1
+        // not to start the new launcher afterwards. Also written to work/logs/self-update.txt (the
+        // Windows launcher has no console).
+        let lay = layout::Layout::detect(find_root());
+        let logf = lay.work.join("logs").join("self-update.txt");
+        let _ = std::fs::create_dir_all(logf.parent().unwrap());
+        let _ = std::fs::write(&logf, "");
+        let log = |m: &str| {
+            println!("{m}");
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&logf) { let _ = writeln!(f, "{m}"); }
+        };
+        let japanese = lang::jp_ready(&lay);
+        log(&format!("launcher v{} (acting as v{}), {} edition, asset {}", update::VERSION, update::current(),
+                     if japanese { "Japanese" } else { "normal" }, update::asset(japanese)));
+        let r = match update::check(japanese) {
+            Ok(Some(r)) => r,
+            Ok(None) => { log("no newer release"); return Ok(()); }
+            Err(e) => { log(&format!("check failed: {e}")); std::process::exit(1); }
+        };
+        log(&format!("found {} ({} bytes, sha256 {})", r.tag, r.size, if r.sha256.is_empty() { "none" } else { &r.sha256 }));
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let t = std::thread::spawn(move || update::install(&r, &tx));
+        let mut last = String::new();
+        for m in rx { if m != last { log(&format!("  {m}")); last = m; } }
+        match t.join() {
+            Ok(Ok(())) => log("update installed"),
+            Ok(Err(e)) => { log(&format!("update failed: {e}")); std::process::exit(1); }
+            Err(_) => { log("update thread panicked"); std::process::exit(1); }
+        }
+        return Ok(());
+    }
     if a.len() == 4 && a[1] == "--install" {
         let p: install::Shared = Default::default();
         let root = layout::Layout::detect(find_root()).data;
         let job = p.clone();
-        let t = std::thread::spawn(move || install::run(root, PathBuf::from(&a[2]), PathBuf::from(&a[3]), job));
+        let patch = (a[3] != "-").then(|| PathBuf::from(&a[3]));   // "-": the Japanese original only
+        let t = std::thread::spawn(move || install::run(root, PathBuf::from(&a[2]), patch, job));
         let mut last = String::new();
         while !t.is_finished() {
             std::thread::sleep(Duration::from_millis(500));
@@ -849,13 +1415,33 @@ fn main() -> eframe::Result {
         if g.error.is_some() { std::process::exit(1); }
         return Ok(());
     }
+    // Linux / Steam Deck: the launcher's OpenGL path (EGL/GLX through glutin) fails on SteamOS inside
+    // the AppImage ("NoGlutinConfigs ... provided display handle is not supported"), and so does wgpu's
+    // GLES backend. Draw the launcher with Vulkan, like the game. KZ_RENDERER=glow restores the old path.
+    // (Steam Deck fix by nnnns75, github.com/nnnns75/fix-kenzan-steamdeck.)
+    #[cfg(target_os = "linux")]
+    let use_glow = std::env::var("KZ_RENDERER").map(|v| v.eq_ignore_ascii_case("glow")).unwrap_or(false);
+    #[cfg(target_os = "linux")]
+    if !use_glow && std::env::var_os("WGPU_BACKEND").is_none() {
+        std::env::set_var("WGPU_BACKEND", "vulkan");   // still single-threaded here
+    }
+    #[cfg(not(target_os = "linux"))]
+    let use_glow = true;
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Kenzan! — Launcher")
-            .with_app_id("kenzan-launcher")
+            .with_title("Yakuza: Dead Souls — Launcher")
+            .with_app_id("deadsouls-launcher")
             .with_inner_size([1320.0, 820.0])
             .with_min_inner_size([1100.0, 660.0]),
+        renderer: if use_glow { eframe::Renderer::Glow } else { eframe::Renderer::Wgpu },
         ..Default::default()
     };
-    eframe::run_native("kenzan-launcher", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    eframe::run_native("deadsouls-launcher", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+fn open_url(url: &str) {
+    #[cfg(windows)]
+    let _ = Command::new("explorer").arg(url).spawn();
+    #[cfg(not(windows))]
+    let _ = Command::new("xdg-open").arg(url).spawn();
 }

@@ -71,11 +71,26 @@ impl Layout {
     }
 
     pub fn game(&self) -> PathBuf {
-        self.data.join("game")
+        crate::import::game_dir(&self.data)
     }
 
     /// The module and the executable to boot for a frame rate (30 = the shipped game).
-    pub fn mode(&self, fps: &str) -> (PathBuf, PathBuf) {
+    /// The game module and executable for a frame rate and language.
+    pub fn mode(&self, fps: &str, lang: crate::lang::Lang) -> (PathBuf, PathBuf) {
+        if lang == crate::lang::Lang::Jp {
+            // japanese/ (downloaded), or work/jp with its modules in build/ (a dev tree)
+            let d = crate::lang::jp_dir(self);
+            let m = if self.app.is_some() { d.clone() } else { d.join("build") };
+            #[cfg(windows)]
+            let (m30, m60, m120) = ("KenzanGame.dll", "KenzanGame_60.dll", "KenzanGame_120.dll");
+            #[cfg(not(windows))]
+            let (m30, m60, m120) = ("libInfamous2Game.so", "libInfamous2Game_60.so", "libInfamous2Game_120.so");
+            return match fps {
+                "120" => (m.join(m120), d.join("EBOOT_120.elf")),
+                "60" => (m.join(m60), d.join("EBOOT_60.elf")),
+                _ => (m.join(m30), d.join("EBOOT.elf")),
+            };
+        }
         let ebootdir = if self.app.is_some() { self.modules.clone() } else { self.work.clone() };
         #[cfg(windows)]
         let (m30, m60, m120) = ("KenzanGame.dll", "KenzanGame_60.dll", "KenzanGame_120.dll");
@@ -84,8 +99,14 @@ impl Layout {
         match fps {
             "120" => (self.modules.join(m120), ebootdir.join("EBOOT_120.elf")),
             "60" => (self.modules.join(m60), ebootdir.join("EBOOT_60.elf")),
-            _ => (self.modules.join(m30), self.game().join("PS3_GAME/USRDIR/EBOOT.elf")),
+            _ => (self.modules.join(m30), ebootdir.join("EBOOT.elf")),
         }
+    }
+
+    /// The mods folder: one folder per mod, whose files replace the game's while playing
+    /// (engine runtime/ppu/ppu_fs_loose_mods.h); the game's own files are never changed.
+    pub fn mods(&self) -> PathBuf {
+        self.data.join("mods")
     }
 
     /// The controls file (input.toml), shared with the in-game menu's Controls page.
@@ -103,18 +124,26 @@ impl Layout {
 
     /// The command that plays the game with `env` (the launcher's settings) applied.
     pub fn play_command(&self, fps: &str, env: &[(String, String)]) -> Result<Command, String> {
+        let lang = crate::lang::get(&self.data);
+        // English over the untouched game: the translation layer (engine ppu_fs_loose_mods.h)
+        let tr = crate::lang::translation_dir(&self.data);
+        let tr_env = (lang == crate::lang::Lang::En && crate::lang::has_translation(&self.data))
+            .then(|| tr.display().to_string());
         let Some(app) = &self.app else {
             let mut cmd = Command::new("bash");
             cmd.arg(self.data.join("run.sh")).current_dir(&self.data);
             // the launcher runs inside its own nix-shell (GUI libraries only): run.sh must enter the
             // game's shell.nix itself, so it must not see this one as "already in a nix-shell"
             cmd.env_remove("IN_NIX_SHELL").env_remove("LD_LIBRARY_PATH");
+            let _ = fs::create_dir_all(self.mods());
+            cmd.env("PS3_LOOSE_MODS_DIR", self.mods());
+            let _ = &tr_env;   // (Dead Souls) no translation layer: the game is in English
             for (k, v) in env {
                 cmd.env(k, v);
             }
             return Ok(cmd);
         };
-        let (module, eboot) = self.mode(fps);
+        let (module, eboot) = self.mode(fps, lang);
         let w = &self.work;
         for d in ["hdd0", "hdd1", "no_flash", "logs/player"] {
             fs::create_dir_all(w.join(d)).map_err(|e| e.to_string())?;
@@ -179,12 +208,27 @@ impl Layout {
             ("KZ_INI", p(&self.data.join("kenzan.ini"))),
             ("PS3_INPUT_MAP", p(&self.input_file())),
             ("KZ_FPS", fps.to_string()),
+            ("PS3_LOOSE_MODS_DIR", p(&self.mods())),
+            // the in-game menu's About / Update / Display pages (engine vk_overlay_menu.inc)
+            ("PS3_PORT_NAME", "Ryu ga Gotoku Kenzan! PC port".into()),
+            ("PS3_PORT_BY", "by IvanBarbosaFilho".into()),
+            ("PS3_PORT_URL", "https://github.com/IvanBarbosaFilho/Yakuza-Kenzan-Recomp".into()),
+            ("PS3_PORT_VERSION", format!("v{}", env!("CARGO_PKG_VERSION"))),
+            ("PS3_UPDATE_BY", "launcher".into()),
+            ("PS3_ASPECT_UNSUPPORTED", "1".into()),
+            // shaders translated before release (engine vk_sc_seed_import): made by
+            // tools/make_shader_seed.py, shipped beside the game modules
+            ("PS3RECOMP_VK_SHADER_SEED", p(&self.modules.join("shader_seed"))),
         ];
+        let _ = fs::create_dir_all(self.mods());
         for (k, v) in fixed {
             cmd.env(k, v);
         }
         if fps == "120" {
             cmd.env("KZ_VBLANK_HZ", "120");
+        }
+        if let Some(t) = &tr_env {
+            cmd.env("PS3_TRANSLATION_DIR", t);
         }
         for (k, v) in env {
             cmd.env(k, v);

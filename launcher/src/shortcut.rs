@@ -35,7 +35,8 @@ fn desktop_dir() -> Option<PathBuf> {
 
 /// Writes the shortcut once. Returns a line for the window when it made one.
 pub fn ensure(data: &std::path::Path) -> Option<String> {
-    let appimage = std::env::var("APPIMAGE").ok()?;   // only a mounted AppImage has a stable file to point at
+    let appimage = std::env::var("APPIMAGE").ok()?;
+    if appimage.is_empty() { return None; }   // only a mounted AppImage has a stable file to point at
     let marker = data.join(".shortcut-made");
     if marker.exists() {
         return None;
