@@ -923,6 +923,8 @@ unsigned long long ps3_ms_now(void)
 
 static u32 s_sema_offset = 0;   /* NV406E semaphore offset (label window) */
 static int s_sema_blocked_pass = 0;   /* this drain stopped on a semaphore acquire */
+static int s_win_open;            /* (GCM_RECYCLE_WINDOW) the title's `end` is clipped */
+static u32 s_win_real_end;        /* its real `end` (ctx + 4) while clipped */
 static int s_sema_live = 0;           /* the LAST drain pass ended on one (see cellGcm_drain_sema_blocked) */
 static uint64_t s_ft_sema_t0;          /* PS3_FTRACE: when the walker began waiting on the current acquire */
 /* (critic) what the frame clock's idle wait may end early on -- written by the
@@ -2536,6 +2538,10 @@ void gcm_split_run(u32 kind, u32 a, u32 b, u32 c)
 
 static void gcm_rsx_process_fifo_unlocked(void)
 {
+    /* (Dead Souls, test only) GCM_TEST_DRAIN_SLEEP_US=<us>: sleep before every drain pass -- a slow RSX
+     * thread for headless tests of the recycle window (the walker lagging in the old lap). */
+    { static long slp = -1; if (slp < 0) { const char* e = getenv("GCM_TEST_DRAIN_SLEEP_US"); slp = e ? atol(e) : 0; }
+      if (slp > 0) usleep((useconds_t)slp); }
     s_sema_live = 0;
     s_kw_more = 0;   /* (critic) set again at the end of a full pass */
     { static unsigned _n = 0; static unsigned long long _t0 = 0;
@@ -3422,6 +3428,7 @@ walk_more:
         u32 ctx = vm_read32(s_gcm_ctx_out_ea);
         u32 begin = ctx ? vm_read32(ctx + 0x0) : 0;
         u32 end   = ctx ? vm_read32(ctx + 0x4) : 0;
+        if (s_win_open) end = s_win_real_end;   /* a clipped window is not an overrun */
         u32 cur   = ctx ? vm_read32(ctx + 0x8) : 0;
         /* `get == put` -- a fully drained FIFO -- was too strict. It holds
          * while a title is only clearing, and stops holding the moment its SPU
@@ -3521,12 +3528,101 @@ static u32 gcm_ea2io(u32 ea)
 
 void ppu_gcm_pump(void);
 static int s_recycle_full;   /* (Dead Souls) this recycle waits the old way (walker near begin) */
+/* (Dead Souls 2026-11-30) GCM_RECYCLE_WINDOW (default 1): the safe recycle below waited, at every wrap of
+ * the 8 MB ring, until the walker had read the WHOLE old lap -- in a heavy scene ~20 wraps/s x ~6.5 ms =
+ * the main thread blocked 13% of the time (60 -> 46 fps), the title and the RSX thread taking turns
+ * instead of overlapping. The hardware rule is only "never write over what the RSX has not read": so
+ * when the walker is still in the old lap at X, the title is released at once with its context `end`
+ * clipped to X - GCM_WIN_MARGIN (it can only write below `end`; the reserve calls this callback when it
+ * reaches it). That call is then a window EXTENSION, not a wrap: flush put = current, wait until the
+ * walker is GCM_WIN_MIN past, clip again -- or, once the walker has taken the JUMP to `begin` (it is no
+ * longer ahead of `current`), give back the real `end`. Never laps: every byte the title may write is
+ * below the walker's position in the old lap. The park/acquire/2 s escapes stay as they were (release
+ * with the real end). GCM_RECYCLE_WINDOW=0: the old whole-lap wait. */
+#define GCM_WIN_MARGIN 0x1000u
+#define GCM_WIN_MIN    0x10000u
+static int s_win_on = -1;
+static u32 s_win_ctx;
+static u32 s_win_need = 0x1000u;  /* bytes the title's reserve asked for (cellGcm_fifo_set_need) */
+void cellGcm_fifo_set_need(unsigned int words)
+{
+    const unsigned long long b = (unsigned long long)words * 4ull + 0x40ull;
+    s_win_need = b > 0x400000ull ? 0x400000u : (u32)b;
+}
+static inline u32 gcm_win_min(void) { return s_win_need > GCM_WIN_MIN ? s_win_need : GCM_WIN_MIN; }
+static unsigned long s_win_opened, s_win_ext, s_win_closed, s_win_ext_waited, s_win_ext_ms;
+static u32 gcm_ea2io(u32 ea);
+static u32 gcm_io2ea(u32 io);
+void ppu_gcm_pump(void);
+/* the walker is in the old lap iff it is AHEAD of the title's write position (it never is in the new
+ * lap: there it follows `put`); 0 = wrapped/caught up, else the io offset it stands at */
+static u32 gcm_win_walker_ahead(u32 io_pos)
+{
+    const u32 io_d = gcm_ea2io(g_gcm_fifo_drained_ea);
+    if (io_d == 0xFFFFFFFFu || io_d <= io_pos) return 0;
+    return io_d;
+}
+static void gcm_win_set_end(u32 ctx_ea, u32 begin, u32 io_begin, u32 io_lim)
+{
+    u32 e = begin + (io_lim - io_begin);
+    if (e >= s_win_real_end) { e = s_win_real_end; s_win_open = 0; s_win_closed++; }
+    vm_write32(ctx_ea + 0x4, e);
+}
+static int gcm_win_extend(u32 ctx_ea, u32 begin, u32 current)
+{
+    const u32 io_begin = gcm_ea2io(begin), io_cur = gcm_ea2io(current);
+    if (io_begin == 0xFFFFFFFFu || io_cur == 0xFFFFFFFFu) {   /* cannot reason: give the real end back */
+        vm_write32(ctx_ea + 0x4, s_win_real_end); s_win_open = 0; s_win_closed++; return 1;
+    }
+    s_win_ext++;
+    if (vm_read32(GCM_CONTROL_GUEST_ADDR + 0) != io_cur) {   /* flush, as libgcm's callback does */
+        atomic_thread_fence(memory_order_release);
+        vm_write32(GCM_CONTROL_GUEST_ADDR + 0, io_cur);
+    }
+    const unsigned long long t0 = ps3_ms_now();
+    unsigned long long park_t0 = 0; int sema_ms = 0, waited = 0;
+    static int park_ms_max = -1;
+    if (park_ms_max < 0) { const char* e = getenv("GCM_RECYCLE_PARK_MS"); park_ms_max = e ? atoi(e) : 200; }
+    for (;;) {
+        const u32 io_d = gcm_win_walker_ahead(io_cur);
+        if (!io_d) {                                               /* walker took the JUMP: no clip */
+            vm_write32(ctx_ea + 0x4, s_win_real_end); s_win_open = 0; s_win_closed++; break;
+        }
+        if (io_d >= io_cur + gcm_win_min() + GCM_WIN_MARGIN) { gcm_win_set_end(ctx_ea, begin, io_begin, io_d - GCM_WIN_MARGIN); break; }
+        int esc = 0;
+        if (s_park_off && s_park_off == s_fifo_getoff) {
+            if (!park_t0) park_t0 = ps3_ms_now();
+            if (ps3_ms_now() - park_t0 >= (unsigned long long)park_ms_max) esc = 1;
+        } else park_t0 = 0;
+        if (s_sema_live) { if (++sema_ms > 20) esc = 1; } else sema_ms = 0;
+        if (ps3_ms_now() - t0 >= 2000) esc = 1;
+        if (esc) {   /* as the whole-lap wait did: the title must run to end this wait */
+            if (io_d >= io_cur + s_win_need + GCM_WIN_MARGIN) gcm_win_set_end(ctx_ea, begin, io_begin, io_d - GCM_WIN_MARGIN);
+            else { vm_write32(ctx_ea + 0x4, s_win_real_end); s_win_open = 0; s_win_closed++; }
+            break;
+        }
+        waited = 1;
+        ppu_gcm_pump(); Sleep(1);
+    }
+    s_win_ext_waited += waited; s_win_ext_ms += (unsigned long)(ps3_ms_now() - t0);
+    return 1;
+}
+
 void cellGcm_fifo_recycle(u32 ctx_ea)
 {
     s_recycle_full = 0;
     if (!ctx_ea) return;
     u32 begin   = vm_read32(ctx_ea + 0x0);
     u32 current = vm_read32(ctx_ea + 0x8);
+    if (s_win_on < 0) { const char* e = getenv("GCM_RECYCLE_WINDOW"); s_win_on = !(e && *e == '0'); }
+    if (s_win_open) {
+        if (ctx_ea == s_win_ctx && current > begin && current <= vm_read32(ctx_ea + 0x4)) {
+            gcm_win_extend(ctx_ea, begin, current);
+            return;
+        }
+        if (ctx_ea == s_win_ctx) vm_write32(ctx_ea + 0x4, s_win_real_end);   /* unexpected: unclip */
+        s_win_open = 0; s_win_closed++;
+    }
     if (current <= begin) return;                       /* nothing to recycle */
 
     static int blinkdbg = -1; if (blinkdbg < 0) blinkdbg = getenv("CELLMARK_BLINKDBG") != NULL;
@@ -3623,6 +3719,11 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
         for (;;) {
             const u32 io_d = gcm_ea2io(g_gcm_fifo_drained_ea);
             if (io_d == io_begin || io_d == io_cur || io_d == 0xFFFFFFFFu) break;   /* old lap consumed */
+            if (s_win_on && io_d > io_begin && io_d < io_cur && io_d - io_begin >= gcm_win_min() + GCM_WIN_MARGIN) {
+                s_win_real_end = vm_read32(ctx_ea + 0x4); s_win_ctx = ctx_ea; s_win_open = 1; s_win_opened++;
+                gcm_win_set_end(ctx_ea, begin, io_begin, io_d - GCM_WIN_MARGIN);
+                why = 4; break;                                                    /* window opened */
+            }
             if (s_park_off && s_park_off == s_fifo_getoff) {                       /* parked on a hole */
                 if (!park_t0) { park_t0 = ps3_ms_now(); park_seen = 1; }
                 if (ps3_ms_now() - park_t0 >= (unsigned long long)park_ms_max) { why = 1; break; }   /* title patches */
@@ -3638,8 +3739,11 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
         if (!rs_t0) rs_t0 = now;
         if (now - rs_t0 >= 10000) {
             fprintf(stderr, "[recycle] 10 s: %lu recycles, %lu waited (%lu ms total), parks waited out %lu, "
-                            "released by park timeout %lu, acquire %lu, timeout %lu\n",
-                    rs_n, rs_wait, rs_us, rs_park_seen, rs_park, rs_sema, rs_tmo);
+                            "released by park timeout %lu, acquire %lu, timeout %lu; window: opened %lu, "
+                            "extended %lu (%lu waited, %lu ms), closed %lu\n",
+                    rs_n, rs_wait, rs_us, rs_park_seen, rs_park, rs_sema, rs_tmo,
+                    s_win_opened, s_win_ext, s_win_ext_waited, s_win_ext_ms, s_win_closed);
+            s_win_opened = s_win_ext = s_win_ext_waited = s_win_ext_ms = s_win_closed = 0;
             rs_n = rs_wait = rs_us = rs_park = rs_sema = rs_tmo = rs_park_seen = 0; rs_t0 = now;
         }
     }

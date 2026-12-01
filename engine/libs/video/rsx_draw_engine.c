@@ -3435,7 +3435,16 @@ static u8 eng_border_class(u32 format, u32 border)
         return d == 0x00FFFFFFu ? 2u : 0u;          /* 1.0 -> white (r = 1); 0 -> black */
     }
     if (border == 0x00000000u) return 0u;
-    if (border == 0xFF000000u) return 1u;
+    /* (Dead Souls) 0xFF000000 on a colour texture: transparent black, as RPCS3 ends up presenting it to
+     * the program (on this hardware the border bypasses the view's swizzle, so its alpha does not reach
+     * the lane the program reads as alpha) and as the game looks on the PS3. Taken as opaque black, the
+     * bloom's downsample chain (BORDER, 0xFF000000) gathered alpha 1 from every tap past the edge and the
+     * composite (FP 2ba4ded00f3a784c: colour + alpha) put a white glow around the whole screen.
+     * PS3RECOMP_ENG_BORDER_OPAQUE=1: opaque black, as before. */
+    if (border == 0xFF000000u) {
+        static int ob = -1; if (ob < 0) { const char* e = getenv("PS3RECOMP_ENG_BORDER_OPAQUE"); ob = e && *e == '1'; }
+        return ob ? 1u : 0u;
+    }
     if (border == 0xFFFFFFFFu) return 2u;
     return 3u;                                      /* not expressible: edge clamp */
 }
@@ -6806,6 +6815,13 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
         mask |= 1u << u;
         eng_decode_sampler(t.filter, t.wrap, t.control0, &samplers[u]);
         samplers[u].border = eng_border_class(t.format, t.border_color);
+        { static int on = -1; static u64 want;   /* (Dead Souls, diagnostic) PS3RECOMP_DBG_BORDER_FP=<fp hash>: that
+            * program's units read opaque black outside their texture (BORDER) */
+          if (on < 0) { const char* e = getenv("PS3RECOMP_DBG_BORDER_FP"); on = e ? 1 : 0; if (e) want = strtoull(e, NULL, 16); }
+          if (on && eng_current_fp_structural() == want) {
+              static int wv = -1, bc = -1;   /* PS3RECOMP_DBG_WRAP (default 4) / PS3RECOMP_DBG_BCLASS (default 1) */
+              if (wv < 0) { const char* x = getenv("PS3RECOMP_DBG_WRAP"); wv = x ? atoi(x) : 4; x = getenv("PS3RECOMP_DBG_BCLASS"); bc = x ? atoi(x) : 1; }
+              samplers[u].wrap_s = samplers[u].wrap_t = samplers[u].wrap_r = (u8)wv; samplers[u].border = (u8)bc; } }
         /* Wrap modes that read SET_TEXTURE_BORDER_COLOR (4 BORDER, 5 CLAMP,
          * 7 MIRROR_ONCE_BORDER, 8 MIRROR_ONCE_CLAMP) with a colour the
          * backends cannot express (they sample one of transparent black,
@@ -7404,6 +7420,63 @@ static void sink_end_body(void* user, const rsx_dispatch* r)
                           u, textures[u], t.location, t.offset, t.format, t.width, t.height, t.mipmaps, t.pitch,
                           t.cubemap, t.remap, t.filter, t.control0, t.wrap);
               } } } }
+
+    /* (Dead Souls) PS3RECOMP_ENG_FPSTATE=<hex structural hash>: for the first 2 draws with that fragment
+     * program, every enabled texture unit's raw registers (address modes, border colour, filter, remap)
+     * and the program's microcode -- what a post-process pass reads outside its textures. */
+    { static int on = -1; static u64 want; static int hits;
+      if (on < 0) { const char* e = getenv("PS3RECOMP_ENG_FPSTATE"); on = e ? 1 : 0; if (e) want = strtoull(e, NULL, 16); }
+      static int maxhits = -1; if (maxhits < 0) { const char* m = getenv("PS3RECOMP_ENG_FPSTATE_N"); maxhits = m ? atoi(m) : 2; }
+      /* PS3RECOMP_ENG_FPSTATE_TRIGGER=<file>: re-arm (hits = 0) when the file appears; that round also
+       * reads every enabled unit's texture back to <file>_u<N>.ppm/.a.pgm (8-bit RGBA). */
+      static const char* ftrig = (const char*)-1; static int fdump; static u32 fpoll;
+      if (ftrig == (const char*)-1) ftrig = getenv("PS3RECOMP_ENG_FPSTATE_TRIGGER");
+      if (on && ftrig && (++fpoll & 63u) == 0 && access(ftrig, F_OK) == 0) { unlink(ftrig); hits = 0; fdump = 1; }
+      if (on && hits < maxhits) {
+          const eng_fp_memo* fpm = NULL;
+          const u64 fk = eng_guest_programs(NULL, &fpm) && fpm ? fpm->structural : 0;
+          if (fk == want) {
+              hits++;
+              fprintf(stderr, "[fpstate] surface format 0x%08X cmask 0x%08X\n", rsx_dsp_reg(&g.rsx, 0x0208u), rsx_dsp_reg(&g.rsx, 0x0324u));
+              fprintf(stderr, "[fpstate] fp=%016llx target 0x%08X verts=%u blend %X %08X/%08X eq %08X\n", (unsigned long long)fk,
+                      n_targets ? g.surfaces[targets[0]].offset : 0u, dc.n_verts, rsx_dsp_reg(&g.rsx, 0x0310u),
+                      rsx_dsp_reg(&g.rsx, 0x0314u), rsx_dsp_reg(&g.rsx, 0x0318u), rsx_dsp_reg(&g.rsx, 0x0320u));
+              for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) {
+                  rsx_dsp_texture t; rsx_dsp_get_texture(&g.rsx, u, &t);
+                  if (!t.enabled) continue;
+                  fprintf(stderr, "[fpstate]   unit %2u off 0x%08X loc %u fmt 0x%02X %ux%u mips %u remap 0x%08X filter 0x%08X ctl0 0x%08X addr 0x%08X border 0x%08X -> h%u\n",
+                          u, t.offset, t.location, t.format, t.width, t.height, t.mipmaps, t.remap, t.filter, t.control0, t.wrap, t.border_color, textures[u]);
+                  for (u32 si = 0; si < g.n_surfaces; si++)   /* the render targets at that address */
+                      if (g.surfaces[si].offset == t.offset && g.surfaces[si].handle)
+                          fprintf(stderr, "[fpstate]      surface %u: off 0x%08X %ux%u h%u kq %u keep %u\n", si, g.surfaces[si].offset,
+                                  g.surfaces[si].w, g.surfaces[si].h, g.surfaces[si].handle, g.surfaces[si].kq, g.surfaces[si].keep);
+              }
+              if (fpm) for (u32 k = 0; k < fpm->constants.count && k < 16; k++) {
+                  float fv[4]; memcpy(fv, fpm->constants.values[k], 16);
+                  fprintf(stderr, "[fpstate]   const %u: %g %g %g %g\n", k, fv[0], fv[1], fv[2], fv[3]); }
+              if (fdump && ftrig && g.be->readback) { fdump = 0;
+                  for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) {
+                      rsx_dsp_texture t; rsx_dsp_get_texture(&g.rsx, u, &t);
+                      if (!t.enabled || !textures[u] || !t.width || !t.height || t.width > 4096 || t.height > 4096) continue;
+                      u8* px = (u8*)malloc((size_t)t.width * t.height * 4); if (!px) continue;
+                      g.be->readback(g.be->user, textures[u], 0, 0, t.width, t.height, px, t.width * 4);
+                      char name[600]; snprintf(name, sizeof name, "%s_u%u.ppm", ftrig, u);
+                      FILE* f = fopen(name, "wb"); snprintf(name, sizeof name, "%s_u%u_a.pgm", ftrig, u);
+                      FILE* fa = fopen(name, "wb");
+                      if (f) fprintf(f, "P6 %u %u 255\n", t.width, t.height);
+                      if (fa) fprintf(fa, "P5 %u %u 255\n", t.width, t.height);
+                      for (u32 i = 0; i < t.width * t.height; i++) { if (f) fwrite(px + i * 4, 1, 3, f); if (fa) fputc(px[i * 4 + 3], fa); }
+                      if (f) fclose(f); if (fa) fclose(fa); free(px);
+                      fprintf(stderr, "[fpstate]   unit %u texture -> %s_u%u.ppm\n", u, ftrig, u);
+                  } }
+              if (fpm && fpm->bytes)
+                  for (u32 o = 0; o < fpm->size; o += 16) {
+                      fprintf(stderr, "[fpstate]   ucode +%03X:", o);
+                      for (u32 b = 0; b < 16 && o + b < fpm->size; b += 4)
+                          fprintf(stderr, " %02X%02X%02X%02X", fpm->bytes[o + b], fpm->bytes[o + b + 1], fpm->bytes[o + b + 2], fpm->bytes[o + b + 3]);
+                      fprintf(stderr, "\n");
+                  }
+          } } }
 
     /* PS3RECOMP_ENG_SKIP_FP=<hex>[,<hex>...]: drop draws whose fragment
      * program has that structural hash (TEXSTATE's fp=). Pipeline numbers
@@ -8584,8 +8657,15 @@ static void sink_end_body(void* user, const rsx_dispatch* r)
                   g.be->readback(g.be->user, rb_handle, 0, 0, w, h, px, w * 4);
                   char pp[700]; snprintf(pp, sizeof pp, "%s/%02d_%04d_%08X.ppm", dir, seq, dn, sf.color_offset[0]);
                   FILE* f = fopen(pp, "wb");
-                  if (f) { const u32 ow = w / 4, oh = h / 4; fprintf(f, "P6 %u %u 255\n", ow, oh);
-                      for (u32 y = 0; y < oh; y++) for (u32 x = 0; x < ow; x++) fwrite(px + ((size_t)(y * 4) * w + x * 4) * 4, 1, 3, f);
+                  const u32 dq = w <= 512u ? 1u : 4u;   /* (Dead Souls) small targets at full size */
+                  if (f) { const u32 ow = w / dq, oh = h / dq; fprintf(f, "P6 %u %u 255\n", ow, oh);
+                      for (u32 y = 0; y < oh; y++) for (u32 x = 0; x < ow; x++) fwrite(px + ((size_t)(y * dq) * w + x * dq) * 4, 1, 3, f);
+                      fclose(f); }
+                  /* (Dead Souls) the alpha channel too, as a grey image (_a.pgm): passes that carry a mask there */
+                  snprintf(pp, sizeof pp, "%s/%02d_%04d_%08X_a.pgm", dir, seq, dn, sf.color_offset[0]);
+                  f = fopen(pp, "wb");
+                  if (f) { const u32 ow = w / dq, oh = h / dq; fprintf(f, "P5 %u %u 255\n", ow, oh);
+                      for (u32 y = 0; y < oh; y++) for (u32 x = 0; x < ow; x++) fputc(px[((size_t)(y * dq) * w + x * dq) * 4 + 3], f);
                       fclose(f); }
                   free(px);
               } } } }

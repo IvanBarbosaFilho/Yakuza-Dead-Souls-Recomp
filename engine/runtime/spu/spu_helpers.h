@@ -2051,30 +2051,59 @@ static inline u128 spu_fsmbi(int32_t imm) {
  * a word, 0..7 for a doubleword. Every store is mapped through SPU_W to land at
  * the right host index. Verified to compose correctly with the fixed shufb for
  * both cbd-generated and immediate/LS-constant controls. */
-static inline u128 spu_cbd_pos(int pos) {
+static inline u128 spu_cbd_pos_ref(int pos) {
     u128 r; for(int t=0;t<16;t++) r._u8[SPU_W(t)] = (uint8_t)(0x10 + t);
     r._u8[SPU_W(pos & 0xF)] = 0x03;                 /* a's preferred byte = SPU byte 3 */
     return r;
 }
-static inline u128 spu_chd_pos(int pos) {
+static inline u128 spu_chd_pos_ref(int pos) {
     u128 r; for(int t=0;t<16;t++) r._u8[SPU_W(t)] = (uint8_t)(0x10 + t);
     int p = (pos & 0xF) & ~1;                       /* SPU halfword byte positions p, p+1 */
     r._u8[SPU_W(p)]   = 0x02;                        /* a SPU byte 2 (hi byte of preferred hw) */
     r._u8[SPU_W(p+1)] = 0x03;                        /* a SPU byte 3 (lo byte) */
     return r;
 }
-static inline u128 spu_cwd_pos(int pos) {
+static inline u128 spu_cwd_pos_ref(int pos) {
     u128 r; for(int t=0;t<16;t++) r._u8[SPU_W(t)] = (uint8_t)(0x10 + t);
     int p = (pos & 0xF) & ~3;
     for(int k=0;k<4;k++) r._u8[SPU_W(p+k)] = (uint8_t)k;   /* a SPU bytes 0..3 (preferred word) */
     return r;
 }
-static inline u128 spu_cdd_pos(int pos) {
+static inline u128 spu_cdd_pos_ref(int pos) {
     u128 r; for(int t=0;t<16;t++) r._u8[SPU_W(t)] = (uint8_t)(0x10 + t);
     int p = (pos & 0xF) & ~7;
     for(int k=0;k<8;k++) r._u8[SPU_W(p+k)] = (uint8_t)k;   /* a SPU bytes 0..7 (preferred dword) */
     return r;
 }
+/* (Dead Souls 2026-11-30) the x86 forms of the four controls, built in registers: the reference forms
+ * store the 16-byte base, poke 1-8 bytes and reload it -- a failed store-to-load forward on every use
+ * (60% of dsja's hottest function 0x8428 sat on that reload). Lane maths: SPU byte t is host byte t^3
+ * (SPU_W), so SPU halfword h is host 16-bit lane h^1 and holds 0x0203 there; SPU words / dwords map to
+ * host 32-bit lanes directly. tests/test_spu_cxd.c checks every position against the _ref forms. */
+#if SPU_X86_SIMD
+#define SPU_CXD_BASE _mm_setr_epi32(0x10111213, 0x14151617, 0x18191A1B, 0x1C1D1E1F)
+static inline u128 spu_cbd_pos(int pos) {
+    const __m128i m = _mm_cmpeq_epi8(_mm_setr_epi8(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15), _mm_set1_epi8((char)((pos & 0xF) ^ 3)));
+    return spu__xs(_mm_blendv_epi8(SPU_CXD_BASE, _mm_set1_epi8(0x03), m));
+}
+static inline u128 spu_chd_pos(int pos) {
+    const __m128i m = _mm_cmpeq_epi16(_mm_setr_epi16(0,1,2,3,4,5,6,7), _mm_set1_epi16((short)(((pos & 0xF) >> 1) ^ 1)));
+    return spu__xs(_mm_blendv_epi8(SPU_CXD_BASE, _mm_set1_epi16(0x0203), m));
+}
+static inline u128 spu_cwd_pos(int pos) {
+    const __m128i m = _mm_cmpeq_epi32(_mm_setr_epi32(0, 1, 2, 3), _mm_set1_epi32((pos & 0xF) >> 2));
+    return spu__xs(_mm_blendv_epi8(SPU_CXD_BASE, _mm_set1_epi32(0x00010203), m));
+}
+static inline u128 spu_cdd_pos(int pos) {
+    const __m128i m = _mm_cmpeq_epi32(_mm_setr_epi32(0, 0, 1, 1), _mm_set1_epi32((pos & 0xF) >> 3));
+    return spu__xs(_mm_blendv_epi8(SPU_CXD_BASE, _mm_setr_epi32(0x00010203, 0x04050607, 0x00010203, 0x04050607), m));
+}
+#else
+static inline u128 spu_cbd_pos(int pos) { return spu_cbd_pos_ref(pos); }
+static inline u128 spu_chd_pos(int pos) { return spu_chd_pos_ref(pos); }
+static inline u128 spu_cwd_pos(int pos) { return spu_cwd_pos_ref(pos); }
+static inline u128 spu_cdd_pos(int pos) { return spu_cdd_pos_ref(pos); }
+#endif
 static inline u128 spu_cbd(u128 a, int i7){ return spu_cbd_pos((int)a._u32[0]+i7); }
 static inline u128 spu_chd(u128 a, int i7){ return spu_chd_pos((int)a._u32[0]+i7); }
 static inline u128 spu_cwd_ref(u128 a, int i7){ return spu_cwd_pos((int)a._u32[0]+i7); }

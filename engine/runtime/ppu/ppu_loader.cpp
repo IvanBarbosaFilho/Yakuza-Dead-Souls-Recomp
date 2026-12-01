@@ -67,6 +67,7 @@ static uint32_t loader_vscr_default(void)
 #include <unistd.h>
 #endif
 extern "C" uint32_t ppu_prof_resolve_host(void* ra);
+extern "C" uint32_t ppu_prof_resolve_host_cached(void* ra);
 extern "C" uint32_t g_ps3_sdk_version;    /* sys_process_get_sdk_version */
 extern "C" int32_t  g_ppu_primary_prio;   /* main thread priority (sys_ppu_thread.c) */
 
@@ -2728,6 +2729,21 @@ extern "C" uint32_t ppu_prof_resolve_host(void* ra)
     return lo ? g_inv[lo - 1].guest : 0;
 }
 
+/* The same answer through a per-thread cache, for the callers that stamp on every
+ * lv2 syscall and HLE call (ppu_prof_stamp): the binary search over ~36k functions
+ * was ~1% of Dead Souls' main thread. A call site's answer never changes once the
+ * table is built, and the cache is the thread's own (no sharing, no tearing). */
+extern "C" uint32_t ppu_prof_resolve_host_cached(void* ra)
+{
+    struct slot { void* ra; uint32_t guest; };
+    static thread_local slot c[512];
+    slot& e = c[((uintptr_t)ra >> 2) & 511u];
+    if (e.ra == ra) return e.guest;
+    const uint32_t g = ppu_prof_resolve_host(ra);
+    if (g_inv_n) { e.ra = ra; e.guest = g; }   /* not before the table exists */
+    return g;
+}
+
 /* The indirect-call target cache (ppu3 agent, 2026-11-08; PS3_ICALL_CACHE=0 = off).
  * The table above is 3 MB of two parallel arrays; a scene walk's virtual calls
  * spread over it, so each lookup is two cache misses. In front of it: 8192 entries
@@ -4166,7 +4182,7 @@ extern "C" void lv2_syscall_body(ppu_context* ctx)
     /* Guest-PC breadcrumb for the sampling profiler: record the syscall
      * callsite (lr) in the runtime-side thread info. cia itself is the thread
      * entry OPD (load-bearing for the entry trampoline) -- do not touch it. */
-    ppu_prof_stamp(ctx, ppu_prof_resolve_host(__builtin_return_address(0)));
+    ppu_prof_stamp(ctx, ppu_prof_resolve_host_cached(__builtin_return_address(0)));
     /* PS3_SCTRACE_TID: trace every lv2 syscall made by the loader/worker thread
      * (tid=1) so we can see what it does AFTER receiving its q=1 event and why
      * it never registers handlers / loads assets. */

@@ -36,6 +36,9 @@
 #include <string.h>
 #include <time.h>
 #ifndef _WIN32
+#include <unistd.h>   /* usleep: the raw-job trigger thread */
+#endif
+#ifndef _WIN32
 #include <pthread.h>
 #endif
 #ifndef _WIN32
@@ -366,6 +369,54 @@ static void gst_init(void)
     fprintf(stderr, "[gstrace] armed: image %d for %d s when %s appears\n", s_gst_img, s_gst_secs, s_gst_trig);
 }
 
+/* (Dead Souls 2026-11-30) PS3_JOBREC_TRIGGER=<file> for raw-job recording (PS3_JOBREC_DS + PS3_JOBREC_MOD):
+ * the whole recorder -- every hook, the inline channel paths off -- stays OFF until <file> appears (polled
+ * every 200 ms, removed when found), then records for DS_JOBREC_SECS (default 6) or until PS3_JOBREC_MAX
+ * jobs per wanted module, and switches itself off again (new recordings stop first; 300 ms later the
+ * hooks). The game runs at full speed before and after: armed for a whole play session, a few seconds of
+ * slowdown where the player triggers it. */
+static volatile int s_rec_closed;
+static int s_trig_mode;
+static char s_trig_path[1024];
+static void* jr_raw_trigger_thread(void* arg)
+{
+    (void)arg;
+    const char* e = getenv("DS_JOBREC_SECS");
+    const uint64_t secs = e && atoi(e) > 0 ? (uint64_t)atoi(e) : 6u;
+    for (;;) {
+        FILE* f = fopen(s_trig_path, "r");
+        if (f) { fclose(f); remove(s_trig_path); break; }
+        usleep(200000);
+    }
+    s_after_ms = jr_ms_now();
+    fprintf(stderr, "[jobrec] triggered: recording for %llu s (%s)\n", (unsigned long long)secs, s_trig_path);
+    g_spu_jobrec_mode = s_trig_mode;
+    const uint64_t t0 = jr_ms_now();
+    for (;;) {
+        usleep(100000);
+        int full = s_max > 0;
+        for (int i = 0; full && i < JR_MAX_OVL; i++) if (s_want[i] && s_recorded[i] < s_max) full = 0;
+        if (full || jr_ms_now() - t0 >= secs * 1000u) break;
+    }
+    s_rec_closed = 1;
+    usleep(300000);
+    g_spu_jobrec_mode = 0;
+    fprintf(stderr, "[jobrec] recording window closed after %.1f s\n", (jr_ms_now() - t0) / 1000.0);
+    return NULL;
+}
+static int jr_raw_trigger_arm(int mode)
+{
+    const char* te = getenv("PS3_JOBREC_TRIGGER");
+    if (!(te && *te)) return 0;
+    snprintf(s_trig_path, sizeof s_trig_path, "%s", te);
+    s_trig_mode = mode;
+    pthread_t th;
+    if (pthread_create(&th, NULL, jr_raw_trigger_thread, NULL) != 0) return 0;
+    pthread_detach(th);
+    fprintf(stderr, "[jobrec] raw-job recording armed: off until %s appears\n", s_trig_path);
+    return 1;
+}
+
 __attribute__((constructor)) static void jr_init(void)
 {
     LARGE_INTEGER f; QueryPerformanceFrequency(&f); s_qpf = (uint64_t)f.QuadPart;
@@ -446,6 +497,7 @@ __attribute__((constructor)) static void jr_init(void)
         s_fn_mode = mode; g_spu_jobrec_fn_armed = 1; mode = 0;
         fprintf(stderr, "[jobrec] function recording armed (%d function(s)); hooks on only while recording\n", s_fn_n);
     }
+    if ((mode & SPU_JOBREC_RECORD) && !s_fn_n && jr_raw_trigger_arm(mode)) mode = 0;
     g_spu_jobrec_mode = mode;
     gst_init();
     ibseg_init();
@@ -824,7 +876,7 @@ int spu_jobrec_job_call(spu_context* ctx)
     t_jr_ret = ret;
     const uint64_t now_ms = jr_ms_now();
     int rec = 0;
-    if ((mode & SPU_JOBREC_RECORD) && s_want[ovl] && now_ms >= s_after_ms &&
+    if ((mode & SPU_JOBREC_RECORD) && s_want[ovl] && now_ms >= s_after_ms && !s_rec_closed &&
         (s_max <= 0 || s_recorded[ovl] < s_max)) {
         const long n = __atomic_fetch_add(&s_seen[ovl], 1, __ATOMIC_RELAXED);
         if (n % s_every == 0 &&

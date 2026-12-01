@@ -921,6 +921,7 @@ static void split_count(int skipped)
  * after ppu_resv_clear's seq_cst fence, so either this test sees the bit (and notifies) or the
  * GETLLAR's read sees this store -- and a read overlapping the store, which holds the line's stripe,
  * fails spu_lockline_read_valid and reads again. The mirror (PS3_SPU_RESV_MIRROR) stays OFF. */
+static int s_split_chk_live = -1;   /* the live check switch (-1: DS_SPLIT_CHECK decides) */
 void spu_coh_notify_write_from_ppu(uint32_t ea)
 {
     ppu_resv_clear(ea & ~127u, t_ppu_slot);          /* its seq_cst fence orders the test below */
@@ -928,6 +929,27 @@ void spu_coh_notify_write_from_ppu(uint32_t ea)
         const char* e = getenv("PS3_SPU_COH_SPLIT"); s_coh_split = (e && *e == '1');   /* back to OFF: 10 s SPURS stalls in the first session with it on (2026-11-27) */
         fprintf(stderr, "[coh-split] %s (PS3_SPU_COH_SPLIT)\n", s_coh_split ? "on: PPU stores to lines no SPU ever reserved skip the SPU notify" : "off");
     }
+    /* (2026-11-30) live A/B: PS3_SPU_COH_SPLIT_FILE=<file> (run.sh: work/cohsplit_on) -- the split is on while the
+     * file exists; PS3_SPU_SPLIT_CHECK_FILE (work/splitcheck_on) the same for DS_SPLIT_CHECK. Looked at every 64k
+     * stores and at most every 0.5 s. */
+    { static const char *on_path, *chk_path; static _Thread_local unsigned t_n; static _Atomic unsigned long long next_ns;
+      if (__builtin_expect(!on_path, 0)) {
+          const char* e = getenv("PS3_SPU_COH_SPLIT_FILE"); on_path = e && *e ? e : "";
+          e = getenv("PS3_SPU_SPLIT_CHECK_FILE"); chk_path = e && *e ? e : "";
+      }
+      if (*on_path && !(++t_n & 0xFFFFu)) {
+          struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+          const unsigned long long now = (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
+          if (now >= next_ns) {
+              next_ns = now + 500000000ull;
+              FILE* f = fopen(on_path, "r"); const int o = f != NULL; if (f) fclose(f);
+              int c = 0; if (*chk_path) { f = fopen(chk_path, "r"); c = f != NULL; if (f) fclose(f); }
+              if (o != s_coh_split || c != s_split_chk_live) {
+                  s_coh_split = o; s_split_chk_live = c;
+                  fprintf(stderr, "[coh-split] live: split %s, check %s\n", o ? "ON" : "off", c ? "ON" : "off");
+              }
+          }
+      } }
     if (s_coh_split) {
         const uint32_t ln = ea >> SPU_COH_LINE_SHIFT;
         if (!((__atomic_load_n(&s_coh_spu_bitmap[ln >> 3], __ATOMIC_ACQUIRE) >> (ln & 7)) & 1u)) {   /* no SPU ever */
@@ -936,6 +958,7 @@ void spu_coh_notify_write_from_ppu(uint32_t ea)
              * first 40, with what the context and both bitmaps say) and the notify sent anyway, so
              * the check never stalls the game: it only tells where the split is wrong. */
             static int s_chk = -1;
+            if (s_split_chk_live >= 0) s_chk = s_split_chk_live;
             if (__builtin_expect(s_chk < 0, 0)) { const char* e = getenv("DS_SPLIT_CHECK"); s_chk = (e && *e == '1');
                 if (s_chk) fprintf(stderr, "[coh-split] check on (DS_SPLIT_CHECK): a skip a reservation contradicts is logged and notified\n"); }
             int held = 0;
@@ -1120,6 +1143,73 @@ void spu_coh_resv_mirror_set(spu_context* c, uint64_t word)
         __atomic_store_n(&s_resv_mirror[slot], word, __ATOMIC_SEQ_CST);
 }
 
+/* (Dead Souls 2026-11-30) the GETLLAR park's watch list. A SPURS kernel idles by polling SEVERAL lines in
+ * turn (workload selection, the job chain, ...); the park (spu_channels.c) puts it to sleep after 256 polls that
+ * found every one of them unchanged -- but only the LAST line polled is reserved, so a write to one of the
+ * others (the PPU posting a job) woke nobody: the kernel slept its full 1 ms, every batch (menu: 104 ms/s of
+ * PPU job waits; with the park off 3.2). Now the parked context lists every line it was polling here, and a
+ * notify to any of them wakes it. Indexed like s_coh_ctxs; n = 0: not parked / nothing listed.
+ * PS3_SPU_PARK_WATCH=0: the old single-line wake. */
+#define PW_MAX 8
+static uint32_t s_pw_line[SPU_COH_MAX_CTX][PW_MAX];
+static int s_pw_n[SPU_COH_MAX_CTX];
+static unsigned long s_pw_wakes;
+int spu_coh_park_watch(spu_context* ctx, const uint32_t* lines, int n)
+{
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) { const char* e = getenv("PS3_SPU_PARK_WATCH"); on = !(e && *e == '0'); }
+    if (!on) return -1;
+    /* live A/B: the file $PS3_SPU_PARK_WATCH_OFF (run.sh: work/parkwatch_off) present = off; looked at every ~0.5 s */
+    { static const char* off_path; static int off_now; static _Atomic unsigned long long next_ns;
+      if (!off_path) { const char* e = getenv("PS3_SPU_PARK_WATCH_OFF"); off_path = e && *e ? e : ""; }
+      if (*off_path) {
+          struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+          const unsigned long long now = (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
+          if (now >= next_ns) {
+              next_ns = now + 500000000ull;
+              FILE* f = fopen(off_path, "r"); const int o = f != NULL; if (f) fclose(f);
+              if (o != off_now) { off_now = o; fprintf(stderr, "[park-watch] %s (%s)\n", o ? "OFF" : "ON", off_path); }
+          }
+          if (off_now) return -1;
+      } }
+    const int hi = COH_CTX_HI();
+    for (int i = 0; i < hi; i++) {
+        if (__atomic_load_n(&s_coh_ctxs[i], __ATOMIC_RELAXED) != ctx) continue;
+        if (n > PW_MAX) n = PW_MAX;
+        for (int k = 0; k < n; k++) s_pw_line[i][k] = lines[k] & ~127u;
+        __atomic_store_n(&s_pw_n[i], n, __ATOMIC_SEQ_CST);
+        return i;
+    }
+    return -1;
+}
+void spu_coh_park_unwatch(int slot)
+{
+    if (slot >= 0 && slot < SPU_COH_MAX_CTX) __atomic_store_n(&s_pw_n[slot], 0, __ATOMIC_RELEASE);
+}
+/* DS_WAKESTAT: which watched lines wake parked SPUs (the top 8, by line and SPU) */
+static struct { uint32_t line, spu; unsigned long n; } s_pw_top[32];
+static void pw_note(uint32_t line, const spu_context* c)
+{
+    static int st = -1; if (__builtin_expect(st < 0, 0)) st = getenv("DS_WAKESTAT") ? 1 : 0;
+    if (!st) return;
+    for (int i = 0; i < 32; i++) {
+        if (s_pw_top[i].n && (s_pw_top[i].line != line || s_pw_top[i].spu != c->spu_id)) continue;
+        s_pw_top[i].line = line; s_pw_top[i].spu = c->spu_id; s_pw_top[i].n++; return;
+    }
+}
+void spu_coh_park_watch_top(void)
+{
+    for (int k = 0; k < 8; k++) {
+        int b = -1;
+        for (int i = 0; i < 32; i++) if (s_pw_top[i].n && (b < 0 || s_pw_top[i].n > s_pw_top[b].n)) b = i;
+        if (b < 0) break;
+        fprintf(stderr, "[ds-wake]   watched line %08X woke spu %X %lu times\n", s_pw_top[b].line, s_pw_top[b].spu, s_pw_top[b].n);
+        s_pw_top[b].n = 0;
+    }
+    memset(s_pw_top, 0, sizeof s_pw_top);
+}
+unsigned long spu_coh_park_watch_wakes(void) { return __atomic_exchange_n(&s_pw_wakes, 0ul, __ATOMIC_RELAXED); }
+
 static void notify_spus(uint32_t line)
 {
     if (__builtin_expect(sst_on() > 0, 0)) {
@@ -1154,6 +1244,10 @@ static void notify_spus(uint32_t line)
              * straggling store costs latency and not the wakeup itself.
              * PS3_SPU_WAKE_DEFER: issued once this thread drops its stripes. */
             coh_wake(c);
+        } else {
+            const int pn = __atomic_load_n(&s_pw_n[i], __ATOMIC_ACQUIRE);
+            for (int k = 0; k < pn; k++)
+                if (s_pw_line[i][k] == line) { __atomic_add_fetch(&s_pw_wakes, 1ul, __ATOMIC_RELAXED); pw_note(line, c); coh_wake(c); break; }
         }
     }
 }

@@ -1224,6 +1224,8 @@ static int spu_mfc_atomic_body(spu_context* ctx, uint32_t cmd)
              * the snapshot may be stale and unannounced, so read again. */
             if (spu_lockline_read_valid(ea, q) || !RESV_VALID(ctx)) break;
           } }
+        extern int spu_coh_park_watch(spu_context* ctx, const uint32_t* lines, int n);
+        extern void spu_coh_park_unwatch(int slot);
         /* (Dead Souls) PS3_SPU_LLAR_PARK (default 1): an SPU that GETLLARs the same line and reads the
          * same 128 bytes 256 times in a row is polling it (the SPURS kernels' idle loops: two million
          * GETLLARs a second each in Dead Souls, a whole core apiece). It now sleeps until the line is
@@ -1244,21 +1246,37 @@ static int spu_mfc_atomic_body(spu_context* ctx, uint32_t cmd)
               for (int i = 0; i < PK_N; i++) if (t_pk_ea[i] == ea) { k = i; break; }
               if (k >= 0 && (!memcmp(ls, t_pk_line[k][0], MFC_ATOMIC_LINE) ||
                              !memcmp(ls, t_pk_line[k][1], MFC_ATOMIC_LINE))) {
-                  if (++t_pk_n >= 256) {
+                  static int s_pk_polls = -1;   /* PS3_SPU_PARK_POLLS: unchanged polls before the park (default 256) */
+                  if (__builtin_expect(s_pk_polls < 0, 0)) { const char* e = getenv("PS3_SPU_PARK_POLLS"); s_pk_polls = e && atoi(e) > 0 ? atoi(e) : 256; }
+                  if (++t_pk_n >= (unsigned)s_pk_polls) {
                       { static int st = -1; if (st < 0) st = getenv("DS_WAKESTAT") ? 1 : 0;
                         if (st) { s_pk_sleeps++; const unsigned long long now = spu_host_ns();
                             if (!s_pk_t0) s_pk_t0 = now;
                             if (now - s_pk_t0 >= 5000000000ull) {
-                                fprintf(stderr, "[ds-wake] GETLLAR park: %lu sleeps/s\n", s_pk_sleeps / 5);
+                                { extern unsigned long spu_coh_park_watch_wakes(void);
+                                  fprintf(stderr, "[ds-wake] GETLLAR park: %lu sleeps/s, %lu woken by a watched line/s\n", s_pk_sleeps / 5, spu_coh_park_watch_wakes() / 5); extern void spu_coh_park_watch_top(void); spu_coh_park_watch_top(); }
                                 s_pk_t0 = now; s_pk_sleeps = 0; } } }
+                      /* (2026-11-30) every line this thread was polling wakes it, not only the reserved one
+                       * (spu_coherency.c spu_coh_park_watch); each is checked unchanged after the listing */
+                      uint32_t pw[PK_N]; int pwn = 0;
+                      for (int i = 0; i < PK_N; i++) if (t_pk_ea[i] && t_pk_ea[i] != ea) pw[pwn++] = t_pk_ea[i];
+                      const int pw_slot = pwn ? spu_coh_park_watch(ctx, pw, pwn) : -1;
                       __atomic_store_n(&ctx->coh_parked, 1, __ATOMIC_SEQ_CST);
                       __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                      int others_same = 1;
+                      if (pw_slot >= 0)
+                          for (int i = 0; i < PK_N && others_same; i++)
+                              if (t_pk_ea[i] && t_pk_ea[i] != ea &&
+                                  memcmp(vm_base + t_pk_ea[i], t_pk_line[i][0], MFC_ATOMIC_LINE) &&
+                                  memcmp(vm_base + t_pk_ea[i], t_pk_line[i][1], MFC_ATOMIC_LINE)) others_same = 0;
                       AcquireSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
-                      if (RESV_VALID(ctx) && RESV_EA(ctx) == ea && !__atomic_load_n(&ctx->stop_request, __ATOMIC_RELAXED) &&
+                      if (others_same && RESV_VALID(ctx) && RESV_EA(ctx) == ea && !__atomic_load_n(&ctx->stop_request, __ATOMIC_RELAXED) &&
                           gm_equal(mem, ctx->resv_line, MFC_ATOMIC_LINE))
                           SleepConditionVariableSRW((CONDITION_VARIABLE*)&ctx->ch_wait_cv, (SRWLOCK*)&ctx->ch_wait_lock, 1, 0);
                       ReleaseSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
                       __atomic_store_n(&ctx->coh_parked, 0, __ATOMIC_RELEASE);
+                      spu_coh_park_unwatch(pw_slot);
+                      if (!others_same) t_pk_n = 0;   /* another polled line moved: poll on (its snapshot refreshes) */
                   }
               } else {
                   t_pk_n = 0;

@@ -124,6 +124,25 @@ export KZ_STEP_TRIGGER=${KZ_STEP_TRIGGER:-$W/step_now} KZ_STEP_DIR=${KZ_STEP_DIR
 export PS3RECOMP_VK_WINDOW=${PS3RECOMP_VK_WINDOW:-1} PS3RECOMP_VK_GUEST_PROGRAMS=1   # PS3RECOMP_VK_WINDOW=0: no window (tests run in the background)
 export PS3RECOMP_SPIRV_CACHE=${PS3RECOMP_SPIRV_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/deadsouls-lle/spirv}
 mkdir -p "$PS3RECOMP_SPIRV_CACHE"
+# (2026-11-30) whole-pipeline timeline for a play session: with work/ftrace_armed present (and not a test run) the
+# frame tracer (PS3_FTRACE) is armed but off; touch work/ftrace_go to record 10 s; written at exit to work/logs/ftrace_<time>.txt
+if [ -f "$W/ftrace_armed" ] && [ -z "${KZ_TIMEOUT:-}" ] && [ -z "${PS3_FTRACE:-}" ]; then
+  export PS3_FTRACE=0:10:$W/logs/ftrace_$(date +%Y%m%d-%H%M%S).txt PS3_FTRACE_TRIGGER=$W/ftrace_go; rm -f "$W/ftrace_go"
+fi
+# (2026-11-30) live A/B of the gs command block store (func_00E99380 hand patch): work/cmdblock_off present = off
+export DS_CMDBLOCK_OFF_FILE=${DS_CMDBLOCK_OFF_FILE-$W/cmdblock_off}
+# (2026-11-30) live A/B of the PPU->SPU notify split (spu_coherency.c): work/cohsplit_on present = split on,
+# work/splitcheck_on present = DS_SPLIT_CHECK on (logs a skip a live reservation contradicts, and notifies anyway)
+export PS3_SPU_COH_SPLIT_FILE=${PS3_SPU_COH_SPLIT_FILE-$W/cohsplit_on} PS3_SPU_SPLIT_CHECK_FILE=${PS3_SPU_SPLIT_CHECK_FILE-$W/splitcheck_on}
+# (2026-11-30) live A/B of the GETLLAR park watch (spu_coherency.c): touch work/parkwatch_off = off, rm = on
+export PS3_SPU_PARK_WATCH_OFF=${PS3_SPU_PARK_WATCH_OFF-$W/parkwatch_off}   # (2026-11-30) the file is present by default: OFF (heavy map A/B: +2..6 fps for +1 core)
+# (2026-11-30) dsja job capture for a play session: with work/jobrec_armed present (and not a test run) the
+# recorder is ARMED but off; touch work/jobrec_go to record ~6 s of dsja jobs (a few seconds of slowdown),
+# into work/jobrec_play/<time>. Off again by itself; the game is unchanged otherwise.
+if [ -f "$W/jobrec_armed" ] && [ -z "${KZ_TIMEOUT:-}" ] && [ -z "${PS3_JOBREC:-}" ]; then
+  export PS3_JOBREC=$W/jobrec_play/$(date +%Y%m%d-%H%M%S) PS3_JOBREC_DS=1 PS3_JOBREC_MOD=${PS3_JOBREC_MOD:-161}
+  export PS3_JOBREC_MAX=${PS3_JOBREC_MAX:-4000} PS3_JOBREC_TRIGGER=$W/jobrec_go; rm -f "$W/jobrec_go"; mkdir -p "$W/jobrec_play"
+fi
 [ -n "${KZ_TIMEOUT:-}" ] && export PS3_STDIO_UNBUFFERED=${PS3_STDIO_UNBUFFERED:-1}
 run() { if [ -n "${KZ_TIMEOUT:-}" ]; then timeout -s KILL "$KZ_TIMEOUT" "$BIN" "$EBOOT"; else "$BIN" "$EBOOT"; fi; }
 cd "$W"
@@ -131,7 +150,10 @@ cd "$W"
 LOG=last_run; [ -n "${KZ_TIMEOUT:-}" ] && LOG=last_test; export LOG
 if [ -n "${IN_NIX_SHELL:-}" ]; then run >"$W/logs/${LOG}_out.txt" 2>"$W/logs/${LOG}_err.txt"
 else export -f run; export BIN EBOOT KZ_TIMEOUT W
-  nix-shell "$D/../shell.nix" --run 'run >"$W/logs/${LOG}_out.txt" 2>"$W/logs/${LOG}_err.txt"' 2>/dev/null; fi
+  # nix-shell's own messages (downloads, errors) go to logs/nix_shell.txt: a failure there used to be silent
+  nix-shell "$D/../shell.nix" --run 'run >"$W/logs/${LOG}_out.txt" 2>"$W/logs/${LOG}_err.txt"' 2>"$W/logs/nix_shell.txt"
+  ns=$?; if [ $ns -ne 0 ] && grep -qi 'error' "$W/logs/nix_shell.txt"; then
+    echo "nix-shell failed (exit $ns), the game did not start:"; grep -i -m5 'error' "$W/logs/nix_shell.txt"; fi; fi
 echo "exit=$?  logs: $W/logs/${LOG}_{out,err}.txt"
 # A session without KZ_TIMEOUT (a player's run) keeps its own copy: later test runs overwrite last_run_*.
 if [ -z "${KZ_TIMEOUT:-}" ]; then
