@@ -1,3 +1,4 @@
+#include <time.h>
 #include <stdlib.h>
 #include "../../include/ps3emu/log_first.h"   /* PS3_LOG_FIRST */
 #include <stdio.h>
@@ -759,6 +760,39 @@ static __attribute__((noinline)) void burst_inst_run(rsx_dispatch* rsx, u32 m, c
         if (lane == 3u) (*load)++;
     }
 }
+/* (renderer port, 2026-12-01) a vertex program upload in one pass: nh consecutive headers that each start the
+ * upload window (0x0B80) with a multiple of 4 words -- what nh burst_inst_run calls do (program words from
+ * the load slot on, the load slot, vp_gen, the window registers: each holds the last header's word that
+ * covered it), without a header's dispatch between them. The seen counters are off (no_seen) by default;
+ * with them on the caller takes the plain way. */
+void rsx_dispatch_vp_hdrs(rsx_dispatch* rsx, const u32* const* w, const u32* cnt, u32 nh)
+{
+    u32 n = 0;
+    for (u32 h = 0; h < nh; h++) n += cnt[h];
+    if (!n) return;
+    u32* load = &rsx->regs[M_VP_UPLOAD_FROM_ID >> 2];
+    const u32 idx0 = M_VP_UPLOAD_INST >> 2;
+    if (rsx->dirty) {
+        const u32 p0 = *load * 4u;
+        if (p0 < RSX_DSP_VP_WORDS)
+            dsp_dirty_range(rsx, RSX_DSP_BLK_VP0 + p0 / 16u,
+                            RSX_DSP_BLK_VP0 + (p0 + n - 1u < RSX_DSP_VP_WORDS ? p0 + n - 1u : RSX_DSP_VP_WORDS - 1u) / 16u);
+        dsp_dirty(rsx, M_VP_UPLOAD_FROM_ID >> 6);
+        dsp_dirty_range(rsx, idx0 >> 4, (idx0 + 31u) >> 4);
+    }
+    u32 pos = *load * 4u, changed = 0;
+    for (u32 h = 0; h < nh; h++)
+        for (u32 k = 0; k < cnt[h]; k++, pos++) {
+            const u32 arg = __builtin_bswap32(__atomic_load_n(&w[h][k], __ATOMIC_RELAXED));
+            if (pos < RSX_DSP_VP_WORDS && rsx->vp[pos] != arg) { rsx->vp[pos] = arg; changed++; }
+        }
+    rsx->vp_gen += changed;
+    *load += n / 4u;
+    u32 filled = 0;   /* the window registers: from the last header back */
+    for (u32 h = nh; h-- > 0 && filled != 0xFFFFFFFFu; )
+        for (u32 k = 0; k < cnt[h] && k < 32u; k++)
+            if (!(filled >> k & 1u)) { rsx->regs[idx0 + k] = __builtin_bswap32(w[h][k]); filled |= 1u << k; }
+}
 /* (rsx5) PS3RECOMP_DSP_LEAN_BURST (default 1; 0 = every header through the
  * window-testing loop): rsx_dispatch_burst's loop for headers clear of the
  * upload windows. Read with the other switches on the first (slow) burst. */
@@ -774,10 +808,60 @@ static __attribute__((noinline)) void burst_slow(rsx_dispatch* rsx, u32 method, 
                              __builtin_bswap32(__atomic_load_n(&be_words[i], __ATOMIC_RELAXED)));
 }
 
+/* (Dead Souls, renderer port step 2) RSX_METHOD_CENSUS=1: FIFO words and headers per method, top 24 every 5 s */
+static int s_mc_on = -1;
+static unsigned long s_mc_w[0x800], s_mc_h[0x800], s_mc_bursts, s_mc_words;
+/* per draw: which methods were written since the previous draw (the state vocabulary a direct draw path
+ * has to carry); a draw = SET_BEGIN_END (0x1808) with a nonzero primitive */
+static uint64_t s_dw_bits[0x800 / 64];
+static unsigned long s_dw_draws, s_dw_m[0x800], s_dw_words_between;
+static void dw_note(u32 m, const u32* be, u32 i)
+{
+    if (m == (0x1808u >> 2) && be && __builtin_bswap32(be[i]) != 0u) {
+        s_dw_draws++;
+        for (u32 k = 0; k < 0x800u / 64u; k++) { uint64_t b = s_dw_bits[k]; while (b) { const int j = __builtin_ctzll(b); b &= b - 1; s_dw_m[k * 64u + (u32)j]++; } s_dw_bits[k] = 0; }
+        return;
+    }
+    s_dw_bits[m >> 6] |= 1ull << (m & 63u); s_dw_words_between++;
+}
+static const u32* s_mc_be;
+static void mc_note(u32 method, int incr, u32 count)
+{
+    s_mc_bursts++; s_mc_words += count;
+    {   /* per header (cheap): words counted at the header's method; the draw census per register */
+        const u32 m0 = (method >> 2) & 0x7FFu;
+        s_mc_w[m0] += count; s_mc_h[m0]++;
+        if (m0 == (0x1808u >> 2)) dw_note(m0, s_mc_be, 0);
+        else if (!incr) { s_dw_bits[m0 >> 6] |= 1ull << (m0 & 63u); s_dw_words_between += count; }
+        else { for (u32 i = 0; i < count; i++) { const u32 m = (m0 + i) & 0x7FFu; s_dw_bits[m >> 6] |= 1ull << (m & 63u); } s_dw_words_between += count; }
+    }
+    static unsigned tick; if (++tick & 1023u) return;   /* the clock every 1024 headers */
+    static uint64_t t0; struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    const uint64_t now = (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+    if (!t0) t0 = now;
+    if (now - t0 < 5000u) return;
+    t0 = now;
+    fprintf(stderr, "[rsx-census] 5 s: %lu headers, %lu words; top methods (words/headers):", s_mc_bursts, s_mc_words);
+    for (int r = 0; r < 24; r++) { u32 best = 0; for (u32 m = 1; m < 0x800u; m++) if (s_mc_w[m] > s_mc_w[best]) best = m;
+        if (!s_mc_w[best]) break; fprintf(stderr, " %04X %lu/%lu", best * 4u, s_mc_w[best], s_mc_h[best]); s_mc_w[best] = 0; }
+    fprintf(stderr, "\n");
+    if (s_dw_draws) {
+        fprintf(stderr, "[rsx-draws] 5 s: %lu draws, %.1f words between draws; methods by %% of draws that set them:", s_dw_draws, (double)s_dw_words_between / s_dw_draws);
+        for (int r = 0; r < 48; r++) { u32 best = 0; for (u32 m = 1; m < 0x800u; m++) if (s_dw_m[m] > s_dw_m[best]) best = m;
+            if (!s_dw_m[best]) break; fprintf(stderr, " %04X:%.0f", best * 4u, 100.0 * s_dw_m[best] / s_dw_draws); s_dw_m[best] = 0; }
+        fprintf(stderr, "\n");
+    }
+    memset(s_dw_m, 0, sizeof s_dw_m); s_dw_draws = s_dw_words_between = 0;
+    memset(s_mc_w, 0, sizeof s_mc_w); memset(s_mc_h, 0, sizeof s_mc_h); s_mc_bursts = s_mc_words = 0;
+}
 void rsx_dispatch_burst(rsx_dispatch* rsx, u32 method, int incr, const u32* be_words, u32 count)
 {
     if (!count) return;
     method &= 0xFFFFC;
+    if (__builtin_expect(s_mc_on != 0, 0)) {
+        if (s_mc_on < 0) { const char* e = getenv("RSX_METHOD_CENSUS"); s_mc_on = e && *e == '1'; }
+        if (s_mc_on) { s_mc_be = be_words; mc_note(method, incr, count); }
+    }
     /* The fast forms only below 0x2000, with no per-word diagnostic, and once the
      * switches are read (the first call takes the slow form and reads them). */
     if (__builtin_expect(s_ed_on != 0 || s_clog_lo == -2 || !s_plain_ready, 0) ||

@@ -546,7 +546,7 @@ void spu_stop_exit_check(spu_context* ctx)
 void spu_stop(spu_context* ctx)
 {
     /* A job being recorded or replayed (spu_jobrec.h) logs / is served its stops. */
-    if (__builtin_expect(g_spu_jobrec_mode != 0, 0) && spu_jobrec_stop(ctx)) return;
+    if (__builtin_expect(SPU_JR_HOOKS() != 0, 0) && spu_jobrec_stop(ctx)) return;
     /* A lifted `stop` sets status and RETURNS to its caller -- for a SPURS
      * policy this is stop-and-signal: it returns up into the kernel/policy
      * service loop, which continues (i.e. the SPU "resumes" past the stop). That
@@ -1244,8 +1244,18 @@ static int spu_mfc_atomic_body(spu_context* ctx, uint32_t cmd)
           if (s_park && RESV_VALID(ctx)) {
               int k = -1;
               for (int i = 0; i < PK_N; i++) if (t_pk_ea[i] == ea) { k = i; break; }
-              if (k >= 0 && (!memcmp(ls, t_pk_line[k][0], MFC_ATOMIC_LINE) ||
-                             !memcmp(ls, t_pk_line[k][1], MFC_ATOMIC_LINE))) {
+              /* (2026-12-01) PS3_SPU_PARK_IGNORE_IDLE (default 1): on the SPURS instance's line 0 (its EA is the u64 at
+               * kernel LS 0x1C0) the spuIdling byte +0x73 is left out of "unchanged": every kernel flips its own bit
+               * when it goes idle or finds work, so with prompt wakes no kernel ever saw line 0 unchanged and none
+               * parked (park-diff: ~17k changes/s, all in +0x73; +1 core in the menu). A change elsewhere still
+               * counts; the cost of a wrong guess is a poll up to 1 ms late, never a stale value. */
+              static int s_ign_idle = -1;
+              if (__builtin_expect(s_ign_idle < 0, 0)) { const char* e = getenv("PS3_SPU_PARK_IGNORE_IDLE"); s_ign_idle = e && *e == '1';   /* default OFF: no effect measured */ }
+              const uint32_t pk_spurs = s_ign_idle ? (spu_ls_read32(ctx, 0x1C4u) & ~127u) : 1u;
+              #define PK_EQ(A_, B_, EA_) (((EA_) & ~127u) == pk_spurs \
+                  ? (!memcmp((A_), (B_), 0x73) && !memcmp((A_) + 0x74, (B_) + 0x74, MFC_ATOMIC_LINE - 0x74)) \
+                  : !memcmp((A_), (B_), MFC_ATOMIC_LINE))
+              if (k >= 0 && (PK_EQ(ls, t_pk_line[k][0], ea) || PK_EQ(ls, t_pk_line[k][1], ea))) {
                   static int s_pk_polls = -1;   /* PS3_SPU_PARK_POLLS: unchanged polls before the park (default 256) */
                   if (__builtin_expect(s_pk_polls < 0, 0)) { const char* e = getenv("PS3_SPU_PARK_POLLS"); s_pk_polls = e && atoi(e) > 0 ? atoi(e) : 256; }
                   if (++t_pk_n >= (unsigned)s_pk_polls) {
@@ -1267,8 +1277,8 @@ static int spu_mfc_atomic_body(spu_context* ctx, uint32_t cmd)
                       if (pw_slot >= 0)
                           for (int i = 0; i < PK_N && others_same; i++)
                               if (t_pk_ea[i] && t_pk_ea[i] != ea &&
-                                  memcmp(vm_base + t_pk_ea[i], t_pk_line[i][0], MFC_ATOMIC_LINE) &&
-                                  memcmp(vm_base + t_pk_ea[i], t_pk_line[i][1], MFC_ATOMIC_LINE)) others_same = 0;
+                                  !PK_EQ(vm_base + t_pk_ea[i], t_pk_line[i][0], t_pk_ea[i]) &&
+                                  !PK_EQ(vm_base + t_pk_ea[i], t_pk_line[i][1], t_pk_ea[i])) others_same = 0;
                       AcquireSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
                       if (others_same && RESV_VALID(ctx) && RESV_EA(ctx) == ea && !__atomic_load_n(&ctx->stop_request, __ATOMIC_RELAXED) &&
                           gm_equal(mem, ctx->resv_line, MFC_ATOMIC_LINE))
@@ -1279,6 +1289,25 @@ static int spu_mfc_atomic_body(spu_context* ctx, uint32_t cmd)
                       if (!others_same) t_pk_n = 0;   /* another polled line moved: poll on (its snapshot refreshes) */
                   }
               } else {
+                  /* (2026-12-01) DS_PARK_DIFF=1: which bytes of a polled line changed between two polls of the same
+                   * thread (why a poll loop never parks): per line, the changed byte offsets, every 5 s */
+                  { static int dd = -1; if (__builtin_expect(dd < 0, 0)) dd = getenv("DS_PARK_DIFF") ? 1 : 0;
+                    if (dd && k >= 0) {
+                        static struct { uint32_t ea, pc; unsigned long n; unsigned long byte_n[128]; } tb[16];
+                        static unsigned long long t0;
+                        int s = -1;
+                        for (int q = 0; q < 16; q++) if (tb[q].n && tb[q].ea == ea) { s = q; break; }
+                        if (s < 0) for (int q = 0; q < 16; q++) if (!tb[q].n) { s = q; tb[q].ea = ea; tb[q].pc = (uint32_t)ctx->pc & SPU_LS_MASK; break; }
+                        if (s >= 0) { tb[s].n++; for (int b = 0; b < MFC_ATOMIC_LINE; b++) if (ls[b] != t_pk_line[k][0][b]) tb[s].byte_n[b]++; }
+                        const unsigned long long now = spu_host_ns();
+                        if (!t0) t0 = now;
+                        if (now - t0 >= 5000000000ull) { t0 = now;
+                            for (int q = 0; q < 16; q++) if (tb[q].n > 1000) {
+                                char buf[600]; int o = snprintf(buf, sizeof buf, "[park-diff] line %08X (pc %05X): %lu changes; bytes:", tb[q].ea, tb[q].pc, tb[q].n);
+                                for (int b = 0; b < 128 && o < 560; b++) if (tb[q].byte_n[b] * 4 > tb[q].n) o += snprintf(buf + o, sizeof buf - o, " +%02X:%lu%%", b, 100 * tb[q].byte_n[b] / tb[q].n);
+                                fprintf(stderr, "%s\n", buf);
+                            }
+                            memset(tb, 0, sizeof tb); } } }
                   t_pk_n = 0;
                   if (k < 0) {
                       k = (int)(t_pk_rr++ % PK_N); t_pk_ea[k] = ea;
@@ -1419,6 +1448,23 @@ static int spu_mfc_atomic_body(spu_context* ctx, uint32_t cmd)
             static int s_quiet = -1;
             if (__builtin_expect(s_quiet < 0, 0)) { const char* e = getenv("PS3_SPU_PUTLLC_QUIET"); s_quiet = !(e && *e == '0'); }
             const int unchanged = s_quiet && gm_equal(mem, ls, MFC_ATOMIC_LINE);
+            /* (2026-12-01) SPU_LLCWATCH=<hex line>[:<after s>]: every PUTLLC that changes that line, with the first
+             * two words before -> after (a job chain's pc), the SPU pc and its link register; at most 400 lines */
+            { static int on = -1; static uint32_t wl; static unsigned long long after_ns, t0; static _Atomic int n;
+              if (__builtin_expect(on < 0, 0)) { const char* e = getenv("SPU_LLCWATCH"); on = e != 0;
+                  if (e) { char* d; wl = (uint32_t)strtoul(e, &d, 16) & ~127u; after_ns = (*d == ':') ? (unsigned long long)(atof(d + 1) * 1e9) : 0; } }
+              if (on && !unchanged && (ea & ~127u) == wl) {
+                  const unsigned long long now = spu_host_ns();
+                  if (!t0) t0 = now;
+                  uint32_t o0, o1, w0, w1, o2, w2;
+                  memcpy(&o0, mem, 4); memcpy(&o1, mem + 4, 4); memcpy(&o2, mem + 0x20, 4);
+                  memcpy(&w0, ls, 4); memcpy(&w1, ls + 4, 4); memcpy(&w2, ls + 0x20, 4);
+                  if (now - t0 >= after_ns && n < 400 && (o0 != w0 || o1 != w1)) { n++;   /* only pc changes */
+                      fprintf(stderr, "[llcwatch] %.3f ms spu%u img %d pc %05X lr %05X: +0 %08X_%08X -> %08X_%08X  +20 %08X -> %08X\n",
+                              (now - t0) / 1e6, ctx->spu_id & 7u, ctx->image_id, (unsigned)(ctx->pc & SPU_LS_MASK),
+                              ctx->gpr[0]._u32[0] & SPU_LS_MASK, __builtin_bswap32(o0), __builtin_bswap32(o1),
+                              __builtin_bswap32(w0), __builtin_bswap32(w1), __builtin_bswap32(o2), __builtin_bswap32(w2));
+                  } } }
             if (!unchanged)
             spu_line_copy(ea, mem, ls);                 /* commit local store ((critic2) top-down for RSX memory) */
             /* A committing PUTLLC is a line write like any other, so every
@@ -1574,7 +1620,7 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic(spu_context* ctx
 {
     {   /* the job recorder (spu_jobrec.h); off: a load and a branch */
         int handled;
-        if (__builtin_expect(g_spu_jobrec_mode != 0, 0) && spu_jobrec_atomic(ctx, cmd, &handled))
+        if (__builtin_expect(SPU_JR_HOOKS() != 0, 0) && spu_jobrec_atomic(ctx, cmd, &handled))
             return handled;
     }
     if (cmd != MFC_GETLLAR_CMD && cmd != MFC_PUTLLC_CMD && cmd != MFC_PUTLLUC_CMD &&
@@ -1696,7 +1742,7 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
 {
     /* The job recorder (spu_jobrec.h) logs a recorded job's channel writes and
      * checks a replayed one's against its recording. Off: a load and a branch. */
-    if (__builtin_expect(g_spu_jobrec_mode != 0, 0) && spu_jobrec_wrch(ctx, channel, value._u32[0]))
+    if (__builtin_expect(SPU_JR_HOOKS() != 0, 0) && spu_jobrec_wrch(ctx, channel, value._u32[0]))
         return;
     if (__builtin_expect(g_spu_wrch_inline < 0, 0)) spu_wrch_inline_init();
     spu_dma_lean_init();
@@ -2197,6 +2243,24 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
             }
             ReleaseSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
             unsigned long long waited = GetTickCount64() - start;
+            /* (Dead Souls, 2026-12-02) a lost-reservation event that never comes: the line was written with
+             * the bytes it already held (the 10 ms poll cannot see that) and the writer's notify was lost --
+             * SPURS kernels idle at 0x13F4 then waited 2-3 s (heavy map, whole-game stops). The hardware
+             * fires on ANY store to the line; here an idle wait on it past PS3_SPU_LR_KICK_MS (default 50;
+             * 0 off) gets the event anyway: the kernel re-reads its state and, finding nothing, waits again. */
+            {   static int kick_ms = -1;
+                if (kick_ms < 0) { const char* e = getenv("PS3_SPU_LR_KICK_MS"); kick_ms = e ? atoi(e) : 50; }
+                if (kick_ms > 0 && channel == SPU_RdEventStat && (ctx->event_mask & 0x400u) && RESV_VALID(ctx) &&
+                    waited >= (unsigned long long)kick_ms && !(spu_ev_get(ctx) & 0x400u)) {
+                    spu_ev_raise(ctx, 0x400u);
+                    static unsigned long kicks; static unsigned long long kt0; const unsigned long long now = GetTickCount64();
+                    kicks++; if (!kt0) kt0 = now;
+                    { static int first; if (first++ < 10) fprintf(stderr, "[lr-kick] spu %X pc 0x%05X resv 0x%08X: no event after %llu ms, given\n",
+                                                                ctx->spu_id, ctx->pc & SPU_LS_MASK, RESV_EA(ctx), waited); }
+                    if (now - kt0 >= 30000) { fprintf(stderr, "[lr-kick] 30 s: %lu idle SPURS waits got their event after %d ms\n", kicks, kick_ms); kicks = 0; kt0 = now; }
+                    continue;
+                }
+            }
             if (waited >= next_hb) {
                 fprintf(stderr, "[ch-wait] spu=%X pc=0x%05X ch=%u waited=%llums evstat=0x%X evmask=0x%X resv[valid=%d ea=0x%08X]\n",
                         ctx->spu_id, ctx->pc & SPU_LS_MASK, channel, waited,
@@ -2759,6 +2823,11 @@ static inline int spu_native_code_slot_is(const spu_context* ctx, int image_id, 
         if (ctx->resident_code[k].image_id == image_id && addr >= ctx->resident_code[k].lsa &&
             addr < ctx->resident_code[k].lsa + ctx->resident_code[k].size)
             return 1;
+        /* (2026-12-01) a RELOCATABLE image (the raw jobs 161..166): its natives are registered at the
+         * image-relative address the lifted code passes; the slot it runs from is the one at code_base */
+        else if (ctx->resident_code[k].image_id == image_id && ctx->resident_code[k].lsa == ctx->code_base &&
+                 addr < ctx->resident_code[k].size)
+            return 1;
     return 0;
 }
 int spu_native_entry(spu_context* ctx, uint32_t addr)
@@ -2783,6 +2852,20 @@ int spu_native_entry(spu_context* ctx, uint32_t addr)
     return 0;
 }
 
+/* (2026-12-01) the native registered for addr on this context, without running it (NULL: none) -- for a
+ * caller that resolves once and calls the pointer itself (the native gs_task: zz_nt_gs) */
+int (*spu_native_find(spu_context* ctx, uint32_t addr))(spu_context*)
+{
+    if (__builtin_expect(s_native_on < 0, 0)) (void)spu_native_entry(ctx, 0xFFFFFFFFu);   /* the one-time init */
+    if (!s_native_on) return NULL;
+    for (int i = 0; i < s_native_n; i++)
+        if (s_native[i].addr == addr &&
+            (s_native[i].image_id == ctx->resident_ovl || s_native[i].image_id == ctx->image_id ||
+             (ctx->resident_task > 0 && s_native[i].image_id == ctx->resident_task) ||
+             spu_native_code_slot_is(ctx, s_native[i].image_id, addr)))
+            return s_native[i].fn;
+    return NULL;
+}
 spu_fn spu_lookup(uint32_t addr, int image_id)   /* exported: clang-built fast-path dispatch (spu_dispatch_mt.c) needs it */
 {
     /* Match the context's active image; image_id 0 (context or entry) matches
@@ -5483,7 +5566,7 @@ void spu_indirect_branch(spu_context* ctx)
     /* PS3_JOBREC / PS3_JOBSTAT: the job manager calling a job module is run
      * inside the recorder's wrapper (spu_jobrec.c), which comes back here for
      * the job's entry. */
-    if (__builtin_expect(g_spu_jobrec_mode != 0, 0) && spu_jobrec_job_call(ctx)) return;
+    if (__builtin_expect(SPU_JR_HOOKS() != 0, 0) && spu_jobrec_job_call(ctx)) return;
     ctx->pc &= SPU_LS_MASK & ~3u;   /* (Dead Souls) bi ignores the low 2 bits of the target */
     { extern void spu_reloc_job_entry(spu_context* ctx);
       spu_reloc_job_entry(ctx); }

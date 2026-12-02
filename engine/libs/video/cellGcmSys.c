@@ -1,3 +1,5 @@
+#include <sys/syscall.h>
+#include <unistd.h>
 /*
  * ps3recomp - cellGcmSys HLE module implementation
  *
@@ -128,6 +130,314 @@ static u32 s_current_display_buffer_id = 0;
 static volatile int s_flip_pending = 0;
 /* A flip _cellGcmSetFlipCommand queued in the FIFO: | bufferId, bit 8 = ours. */
 #define GCM_FLIP_MARKER 0xFEAD0100u
+
+/* ---- (Dead Souls, renderer port step 2, 2026-12-01) the direct-record channel -------------------------
+ * The game's own drawing functions (lifted, hooked in the module) hand their state to the GPU thread as
+ * records in this ring instead of RSX commands in the FIFO, and leave in the FIFO one private word,
+ * 0xFEAC0000 | n << 2: "take the next n records here" -- the FIFO keeps the order and every sync point.
+ * Phase 1: a record is the burst the function would have written (method, words), applied by the same
+ * dispatch; later phases make records native state. One producer: the title's drawing thread.
+ * DS_PXN=1 on, 2 = check (the original writes the FIFO; every record is compared with what it wrote). */
+/* plain guest-memory access for the channel's own words (the title's context, its command buffer, the
+ * scratch): none is ever an SPU lock line, so the coherence checks of vm_read32 / vm_write32 are skipped */
+extern u8* vm_base;
+static inline u32 pxr(u32 ea) { u32 v; memcpy(&v, vm_base + ea, 4); return __builtin_bswap32(v); }
+static inline void pxw(u32 ea, u32 v) { v = __builtin_bswap32(v); memcpy(vm_base + ea, &v, 4); }
+#define PXN_N (1u << 21)                       /* ring words */
+#define PXN_PAD 0xFFFFFFFEu                    /* the rest of the lap is empty */
+static u32 s_pxn_ring[PXN_N];
+static volatile u32 s_pxn_head, s_pxn_tail;   /* word counters (mod 2^32), the ring index = & (PXN_N - 1) */
+static u32 s_pxn_main_ctx, s_pxn_ring_lo, s_pxn_ring_hi;   /* the ring: [lo, hi) as its callback last saw it */
+static int s_pxn_mode = -1;
+static unsigned long s_pxg_n, s_pxg_words, s_pxg_fb;   /* ring 1 (gs blocks) counters */
+static int s_pxn_dbg;   /* DS_PXN_DBG (read with DS_PXN) */
+static u32 gcm_ea2io(u32 ea);
+static u32 s_fifo_getoff, s_fifo_calloff;   /* tentative: defined below */
+static int s_pxn_cap;
+unsigned long long ps3_ms_now(void);
+static unsigned long s_pxn_n, s_pxn_fb_ctx, s_pxn_fb_room, s_pxn_fb_thr, s_pxn_chk, s_pxn_chk_bad, s_pxn_applied;
+static long s_pxn_tid;
+int pxn_mode(void)
+{
+    if (__builtin_expect(s_pxn_mode < 0, 0)) { const char* e = getenv("DS_PXN"); s_pxn_mode = e ? atoi(e) : 0; s_pxn_dbg = getenv("DS_PXN_DBG") != NULL;
+        if (s_pxn_mode) fprintf(stderr, "[pxn] direct-record channel: %s (DS_PXN)\n", s_pxn_mode == 2 ? "check mode" : "on"); }
+    return s_pxn_mode;
+}
+static void pxn_stats_fns(void);
+static void pxn_stats(void)
+{
+    static unsigned tick; if (++tick & 1023u) return;   /* the clock every 1024 calls */
+    static unsigned long long t0; const unsigned long long now = ps3_ms_now();
+    if (!t0) t0 = now;
+    if (now - t0 < 5000) return;
+    t0 = now;
+    fprintf(stderr, "[pxn] 5 s: %lu records, %lu applied; fallbacks: %lu other context, %lu no room, %lu other thread; checks %lu (%lu differ); gs blocks %lu (%lu words), %lu not taken\n",
+            s_pxn_n, s_pxn_applied, s_pxn_fb_ctx, s_pxn_fb_room, s_pxn_fb_thr, s_pxn_chk, s_pxn_chk_bad, s_pxg_n, s_pxg_words, s_pxg_fb);
+    s_pxg_n = s_pxg_words = s_pxg_fb = 0;
+    s_pxn_n = s_pxn_applied = s_pxn_fb_ctx = s_pxn_fb_room = s_pxn_fb_thr = s_pxn_chk = s_pxn_chk_bad = 0;
+    pxn_stats_fns();
+}
+static int pxn_producer_ok(void)
+{
+    static __thread long t_tid; if (!t_tid) t_tid = (long)syscall(SYS_gettid);
+    const long tid = t_tid;
+    if (!s_pxn_tid) s_pxn_tid = tid;
+    if (tid != s_pxn_tid) { s_pxn_fb_thr++; return 0; }
+    return 1;
+}
+/* a burst record: [method | incr << 31][n][first word][n - 1 words from guest src_ea]; the FIFO gets the
+ * marker at the context's current. 1 = done, 0 = the caller runs its own code (another context, no room) */
+int pxn_emit_burst(u32 ctx_ea, u32 method, int incr, u32 first, u32 src_ea, u32 nsrc)
+{
+    /* only commands going into the ring itself: the title also points this context at side buffers it
+     * builds once and has the gs task copy into the ring again and again (a marker there would replay) */
+    { const u32 c = ctx_ea ? pxr(ctx_ea + 8) : 0; const u32 b = ctx_ea ? pxr(ctx_ea) : 0;
+      if (!c || b < s_pxn_ring_lo || c >= s_pxn_ring_hi || c < s_pxn_ring_lo) { s_pxn_fb_ctx++; return 0; } }
+    if (!ctx_ea || ctx_ea != __atomic_load_n(&s_pxn_main_ctx, __ATOMIC_ACQUIRE)) { s_pxn_fb_ctx++; return 0; }
+    if (!pxn_producer_ok()) return 0;
+    const u32 cur = pxr(ctx_ea + 8), end = pxr(ctx_ea + 4);
+    if (cur + 8u > end) { s_pxn_fb_room++; return 0; }
+    const u32 need = 4u + nsrc;
+    u32 h = s_pxn_head;
+    const u32 tail = __atomic_load_n(&s_pxn_tail, __ATOMIC_ACQUIRE);
+    const u32 room = PXN_N - (h & (PXN_N - 1u));
+    const u32 pad = room < need ? room : 0u;
+    if (h + pad + need - tail > PXN_N - (PXN_N >> 3)) { s_pxn_fb_room++; return 0; }
+    if (pad) { s_pxn_ring[h & (PXN_N - 1u)] = PXN_PAD; h += pad; }
+    const u32 p0 = h;
+    u32* r = &s_pxn_ring[h & (PXN_N - 1u)];
+    r[0] = p0; r[1] = (method & 0x1FFFCu) | (incr ? 0x80000000u : 0u); r[2] = 1u + nsrc; r[3] = __builtin_bswap32(first);
+    extern u8* vm_base;
+    memcpy(&r[4], vm_base + src_ea, nsrc * 4u);            /* guest words, big-endian as the FIFO holds them */
+    __atomic_store_n(&s_pxn_head, h + need, __ATOMIC_RELEASE);
+    pxw(cur, 0xFEAC0000u | (1u << 2)); pxw(cur + 4u, p0);   /* the marker: n, and where its records start */
+    pxw(ctx_ea + 8, cur + 8u);
+    s_pxn_n++;
+    pxn_stats();
+    return 1;
+}
+/* check mode: the original wrote [c0, c1) of the FIFO -- an optional NOP pad word, then the header and its
+ * words; compare with the record this call would have made */
+void pxn_check_burst(u32 c0, u32 c1, u32 method, int incr, u32 first, const u8* src_be, u32 nsrc)
+{
+    s_pxn_chk++;
+    u32 a = c0;
+    if (c1 > c0 && pxr(a) == 0u) a += 4u;           /* the alignment pad */
+    const u32 hdr = ((1u + nsrc) << 18) | (method & 0x1FFCu) | (incr ? 0u : 0x40000000u);
+    int bad = c1 != a + 4u * (2u + nsrc) || pxr(a) != hdr || pxr(a + 4u) != first;
+    extern u8* vm_base;
+    if (!bad && memcmp(vm_base + a + 8u, src_be, nsrc * 4u)) bad = 1;
+    if (bad) { s_pxn_chk_bad++; static int n; if (n++ < 8) fprintf(stderr, "[pxn] CHECK differs: FIFO %08X..%08X header %08X (want %08X) first %08X (want %08X)\n", c0, c1, pxr(a), hdr, pxr(a + 4u), first); }
+    pxn_stats();
+}
+/* ---- generic capture: a drawing function of the title runs against a scratch command buffer (the
+ * context's begin/end/current pointed at it for the call), and the RSX words it wrote become records. For
+ * functions that only write methods (no holes, no jumps, no flush): pxn_verify (check mode) proves that on
+ * the real ring first. */
+#define PXN_SCR (64u << 10)
+static u32 s_pxn_scr, s_pxn_sv_begin, s_pxn_sv_end, s_pxn_sv_cur, s_pxn_first;
+static unsigned long s_pxn_cap_n[64], s_pxn_cap_words[64], s_pxn_vf_ok[64], s_pxn_vf_bad[64], s_pxn_cap_raw;
+uint32_t sys_ppu_thread_alloc_stack(uint32_t size);
+int pxn_cap_begin(u32 ctx_ea)
+{
+    /* only commands going into the ring itself: the title also points this context at side buffers it
+     * builds once and has the gs task copy into the ring again and again (a marker there would replay) */
+    { const u32 c = ctx_ea ? pxr(ctx_ea + 8) : 0; const u32 b = ctx_ea ? pxr(ctx_ea) : 0;
+      if (!c || b < s_pxn_ring_lo || c >= s_pxn_ring_hi || c < s_pxn_ring_lo) { s_pxn_fb_ctx++; return 0; } }
+    if (!ctx_ea || ctx_ea != __atomic_load_n(&s_pxn_main_ctx, __ATOMIC_ACQUIRE)) { s_pxn_fb_ctx++; return 0; }
+    if (!pxn_producer_ok() || s_pxn_cap) return 0;
+    if (!s_pxn_scr) { const u32 top = sys_ppu_thread_alloc_stack(PXN_SCR); if (!top) return 0; s_pxn_scr = top - PXN_SCR; }
+    const u32 cur = pxr(ctx_ea + 8), end = pxr(ctx_ea + 4);
+    if (cur + 8u > end) { s_pxn_fb_room++; return 0; }
+    s_pxn_sv_begin = pxr(ctx_ea); s_pxn_sv_end = end; s_pxn_sv_cur = cur;
+    pxw(ctx_ea, s_pxn_scr); pxw(ctx_ea + 4, s_pxn_scr + PXN_SCR - 64u);
+    pxw(ctx_ea + 8, s_pxn_scr + (cur & 15u));          /* the same alignment as the real current */
+    s_pxn_cap = 1;
+    return 1;
+}
+/* parse [a, b): headers (incremental / not) and zero pads only; 0 = something else is there */
+static int pxn_parse(u32 a, u32 b, int emit, u32* nrec)
+{
+    *nrec = 0;
+    while (a < b) {
+        const u32 w = pxr(a);
+        if (w == 0u) { a += 4; continue; }
+        const u32 type = w >> 29, count = (w >> 18) & 0x7FFu;
+        if ((type != 0u && type != 2u) || (w & 3u) || w == 0x00020000u || a + 4u + count * 4u > b) return 0;
+        if (emit && count) {
+            const u32 need = 3u + count;
+            u32 h = s_pxn_head;
+            const u32 room = PXN_N - (h & (PXN_N - 1u));
+            if (room < need) { s_pxn_ring[h & (PXN_N - 1u)] = PXN_PAD; h += room; }
+            if (!*nrec) s_pxn_first = h;
+            u32* r = &s_pxn_ring[h & (PXN_N - 1u)];
+            r[0] = h; r[1] = (w & 0xFFFCu) | (type == 0u ? 0x80000000u : 0u); r[2] = count;
+            extern u8* vm_base;
+            memcpy(&r[3], vm_base + a + 4u, count * 4u);
+            __atomic_store_n(&s_pxn_head, h + need, __ATOMIC_RELEASE);
+        }
+        if (count) (*nrec)++;
+        a += 4u + count * 4u;
+    }
+    return 1;
+}
+void pxn_cap_end(u32 ctx_ea, int fid)
+{
+    const u32 a = s_pxn_scr + (s_pxn_sv_cur & 15u), b = pxr(ctx_ea + 8);
+    pxw(ctx_ea, s_pxn_sv_begin); pxw(ctx_ea + 4, s_pxn_sv_end); pxw(ctx_ea + 8, s_pxn_sv_cur);
+    s_pxn_cap = 0;
+    if (b <= a) return;                                       /* wrote nothing (another context?) */
+    u32 n;
+    const u32 tail = __atomic_load_n(&s_pxn_tail, __ATOMIC_ACQUIRE);
+    const int ok = pxn_parse(a, b, 0, &n) && n <= 0x1FFFu && s_pxn_head + (b - a) / 4u * 3u + (b - a) / 4u + PXN_N / 4u - tail <= PXN_N;
+    if (!ok) {                                                /* not plain methods, or no ring room: the words themselves */
+        s_pxn_cap_raw++;
+        u32 cur = s_pxn_sv_cur;
+        if (cur + (b - a) > s_pxn_sv_end) { static int k; if (k++ < 4) fprintf(stderr, "[pxn] capture of %u bytes does not fit the ring: lost\n", b - a); return; }
+        extern u8* vm_base;
+        memmove(vm_base + cur, vm_base + a, b - a);
+        pxw(ctx_ea + 8, cur + (b - a));
+        return;
+    }
+    if (!n) return;
+    if (s_pxn_dbg && fid >= 0 && fid < 64) {   /* DS_PXN_DBG: the first 3 captures of each function, word by word */
+        static int seen[64]; if (seen[fid] < 3) { seen[fid]++;
+            fprintf(stderr, "[pxn-dbg] fn %d wrote %u words:", fid, (b - a) / 4u);
+            for (u32 x = a; x < b && x < a + 4u * 48u; x += 4u) fprintf(stderr, " %08X", pxr(x));
+            fprintf(stderr, "\n"); } }
+    pxn_parse(a, b, 1, &n);
+    pxw(s_pxn_sv_cur, 0xFEAC0000u | (n << 2)); pxw(s_pxn_sv_cur + 4u, s_pxn_first);
+    { static int k; if (k < 40 && s_pxn_dbg) { k++; fprintf(stderr, "[pxn-dbg] cap marker n=%u at ea %08X io %08X (fn %d)\n", n, s_pxn_sv_cur, gcm_ea2io(s_pxn_sv_cur), fid); } }
+    pxw(ctx_ea + 8, s_pxn_sv_cur + 8u);
+    s_pxn_n += n;
+    if (fid >= 0 && fid < 64) { s_pxn_cap_n[fid]++; s_pxn_cap_words[fid] += (b - a) / 4u; }
+    pxn_stats();
+}
+/* check mode: the original ran on the real ring; were its words plain methods? */
+void pxn_verify(u32 c0, u32 c1, int fid)
+{
+    if (fid < 0 || fid >= 64 || c1 <= c0) return;
+    u32 n;
+    if (pxn_parse(c0, c1, 0, &n)) s_pxn_vf_ok[fid]++;
+    else { s_pxn_vf_bad[fid]++; static int k; if (k++ < 12) fprintf(stderr, "[pxn] verify: function #%d wrote more than methods at %08X..%08X (first %08X)\n", fid, c0, c1, pxr(c0)); }
+    pxn_stats();
+}
+static void pxn_stats_fns(void)
+{
+    char b[1600]; int o = 0;
+    for (int f = 0; f < 64; f++) if (s_pxn_cap_n[f] || s_pxn_vf_ok[f] || s_pxn_vf_bad[f])
+        o += snprintf(b + o, sizeof b - o, " #%d %lu/%luw ok%lu bad%lu", f, s_pxn_cap_n[f], s_pxn_cap_words[f], s_pxn_vf_ok[f], s_pxn_vf_bad[f]);
+    if (o) fprintf(stderr, "[pxn] functions:%s; raw %lu\n", b, s_pxn_cap_raw);
+    memset(s_pxn_cap_n, 0, sizeof s_pxn_cap_n); memset(s_pxn_cap_words, 0, sizeof s_pxn_cap_words);
+    memset(s_pxn_vf_ok, 0, sizeof s_pxn_vf_ok); memset(s_pxn_vf_bad, 0, sizeof s_pxn_vf_bad); s_pxn_cap_raw = 0;
+}
+/* ---- ring 1: the gs task's blocks (renderer port, 2026-12-01). The gs task's commands fill holes the
+ * title left in its command buffer with blocks of RSX commands (vertex programs, constants, bone matrices,
+ * vertex arrays: ~2.5 MB a frame in the heavy map). A block becomes ONE record here; the hole gets the
+ * marker (ring bit 15 of n), its position, and a JUMP to the hole's end -- the walker takes one marker
+ * instead of every header. Producer: the gs task's thread (gs_hle.c). PXN_GS_BLOCK=0 off. */
+static u32 s_pxg_ring[PXN_N];
+static volatile u32 s_pxg_head, s_pxg_tail;
+static long s_pxg_tid;
+#define PXN_BLOCK 0x7FFF0001u
+int pxn_gs_block(u32 ea, const u8* be_src, u32 len, u32 out[3])
+{
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) { const char* e = getenv("PXN_GS_BLOCK"); const char* s = getenv("PS3_RSX_SPLIT");
+        on = (pxn_mode() || (e && *e == '1')) && !(e && *e == '0'); (void)s;   /* with the split RSX too: the walker applies them */
+        s_pxn_dbg = getenv("DS_PXN_DBG") != NULL;   /* PXN_GS_BLOCK=1: alone, without DS_PXN */
+        if (on) fprintf(stderr, "[pxn] gs task blocks through the direct channel (PXN_GS_BLOCK)\n"); }
+    if (!on || len < 16u || (len & 3u) || ea < s_pxn_ring_lo || ea + len > s_pxn_ring_hi) return 0;
+    /* (the caller passes only the gs commands that fill holes in the title's command buffer) */
+    static __thread long t_tid; if (!t_tid) t_tid = (long)syscall(SYS_gettid);
+    if (!s_pxg_tid) s_pxg_tid = t_tid;
+    if (t_tid != s_pxg_tid) { s_pxg_fb++; return 0; }
+    const u32 nw = len / 4u, need = 3u + nw;
+    if (need > PXN_N / 8u) { s_pxg_fb++; return 0; }
+    /* plain methods only (headers, their words, zero pads): the walk the record replaces */
+    for (u32 i = 0; i < nw; ) {
+        u32 w; memcpy(&w, be_src + 4u * i, 4); w = __builtin_bswap32(w);
+        if (!w) { i++; continue; }
+        const u32 type = w >> 29, cnt = (w >> 18) & 0x7FFu;
+        if ((type != 0u && type != 2u) || (w & 3u) || w == 0x00020000u || i + 1u + cnt > nw) { s_pxg_fb++; pxn_stats(); return 0; }
+        i += 1u + cnt;
+    }
+    u32 h = s_pxg_head;
+    const u32 tail = __atomic_load_n(&s_pxg_tail, __ATOMIC_ACQUIRE);
+    const u32 room = PXN_N - (h & (PXN_N - 1u));
+    const u32 pad = room < need ? room : 0u;
+    if (h + pad + need - tail > PXN_N - (PXN_N >> 3)) { s_pxg_fb++; return 0; }
+    if (pad) { s_pxg_ring[h & (PXN_N - 1u)] = PXN_PAD; h += pad; }
+    u32* r = &s_pxg_ring[h & (PXN_N - 1u)];
+    r[0] = h; r[1] = PXN_BLOCK; r[2] = nw;
+    memcpy(&r[3], be_src, len);
+    __atomic_store_n(&s_pxg_head, h + need, __ATOMIC_RELEASE);
+    out[0] = 0xFEAC0000u | 0x8000u | (1u << 2);       /* ring 1, one record */
+    out[1] = h;
+    out[2] = 0x20000000u | gcm_ea2io(ea + len);        /* JUMP past the hole */
+    s_pxg_n++; s_pxg_words += nw;
+    pxn_stats();
+    return 1;
+}
+/* a block record: its headers straight to the engine (no walker work between them) */
+int rsx_draw_engine_vp_hdrs(const u32* const* w, const u32* cnt, u32 nh);
+static void pxn_apply_block(const u32* be, u32 nw, int split)
+{
+    for (u32 i = 0; i < nw; ) {
+        const u32 w = __builtin_bswap32(be[i]);
+        if (!w) { i++; continue; }
+        const u32 type = w >> 29, cnt = (w >> 18) & 0x7FFu, method = w & 0xFFFCu;
+        /* a vertex program upload: the run of 0x0B80 headers (incrementing, from the window's start, whole
+         * instructions) in one pass */
+        if (!split && type == 0u && method == 0x0B80u && cnt && cnt <= 32u && !(cnt & 3u)) {
+            const u32* hw[64]; u32 hc[64]; u32 nh = 0, j = i;
+            while (j < nw && nh < 64u) {
+                const u32 x = __builtin_bswap32(be[j]);
+                const u32 xc = (x >> 18) & 0x7FFu;
+                if ((x >> 29) != 0u || (x & 0xFFFCu) != 0x0B80u || !xc || xc > 32u || (xc & 3u) || j + 1u + xc > nw) break;
+                hw[nh] = &be[j + 1u]; hc[nh] = xc; nh++;
+                j += 1u + xc;
+            }
+            if (nh > 1u && rsx_draw_engine_vp_hdrs(hw, hc, nh)) { i = j; continue; }
+        }
+        if (cnt) { if (split) rsx_split_burst(method, type == 0u, &be[i + 1u], cnt); else rsx_draw_engine_burst(method, type == 0u, &be[i + 1u], cnt); }
+        i += 1u + cnt;
+    }
+}
+/* the drain, at a marker: apply its n records from position p. A block the title runs more than once (a
+ * CALLed one) applies them again -- the records stay until the ring laps them (each carries its position) */
+static void pxn_apply(u32 n, u32 p, int split)
+{
+    if (n & 0x2000u) {   /* ring 1 (the gs task's): marker bit 15 = n bit 13 */
+        n &= 0x1FFFu;
+        u32 q = p;
+        const u32 head = __atomic_load_n(&s_pxg_head, __ATOMIC_ACQUIRE);
+        for (u32 k = 0; k < n; k++) {
+            if (s_pxg_ring[q & (PXN_N - 1u)] == PXN_PAD && (q & (PXN_N - 1u))) q += PXN_N - (q & (PXN_N - 1u));
+            const u32* r = &s_pxg_ring[q & (PXN_N - 1u)];
+            if (r[0] != q || r[1] != PXN_BLOCK || head - q > PXN_N) { static int e; if (e++ < 10) fprintf(stderr, "[pxn] gs block marker at %08X: not there\n", q); return; }
+            pxn_apply_block(&r[3], r[2], split);
+            q += 3u + r[2];
+            s_pxn_applied++;
+        }
+        if ((int32_t)(q - s_pxg_tail) > 0) __atomic_store_n(&s_pxg_tail, q, __ATOMIC_RELEASE);
+        return;
+    }
+    u32 q = p;
+    const u32 head = __atomic_load_n(&s_pxn_head, __ATOMIC_ACQUIRE);
+    for (u32 k = 0; k < n; k++) {
+        if (s_pxn_ring[q & (PXN_N - 1u)] == PXN_PAD && (q & (PXN_N - 1u))) q += PXN_N - (q & (PXN_N - 1u));
+        const u32* r = &s_pxn_ring[q & (PXN_N - 1u)];
+        if (r[0] != q || head - q > PXN_N) { static int e; if (e++ < 10) fprintf(stderr, "[pxn] marker for records at %08X: %s (get %08X)\n", q, head - q > PXN_N ? "lapped" : "not there", s_fifo_getoff); return; }
+        const u32 method = r[1] & 0x1FFFCu, cnt = r[2];
+        const int incr = (r[1] >> 31) != 0;
+        if (split) rsx_split_burst(method, incr, &r[3], cnt);
+        else       rsx_draw_engine_burst(method, incr, &r[3], cnt);
+        q += 3u + cnt;
+        s_pxn_applied++;
+    }
+    if ((int32_t)(q - s_pxn_tail) > 0) __atomic_store_n(&s_pxn_tail, q, __ATOMIC_RELEASE);
+}
 /* ponytail: fixed headroom, far above one frame's commands (Simpsons ~10 KB);
  * derive it from the observed per-frame volume if a title outgrows it. */
 #define GCM_FLIP_WRAP_BYTES 0x40000u
@@ -2704,7 +3014,7 @@ walk_more:
                     const u32 w = __builtin_bswap32(__atomic_load_n((const u32*)(hb + (g & 0xFFFFFu)), __ATOMIC_RELAXED));
                     const u32 type = w >> 29;
                     if ((type != 0 && type != 2) || (w & 3u) || w == 0x00020000u ||
-                        (w & 0xFFFF0000u) == 0xFEAD0000u) break;
+                        (w & 0xFFFE0000u) == 0xFEAC0000u) break;   /* FEAD flip, FEAC direct records */
                     const u32 count = (w >> 18) & 0x7FFu, method = w & 0x1FFCu, subch = (w >> 13) & 7u;
                     if (count) {   /* (a count-0 header is a plain skip in the general walk too) */
                         if (!(subch == 0 || (subch == 1 && fast_s1))) break;
@@ -2782,6 +3092,19 @@ walk_more:
                            jump_tgt != s_park_off))
             gcm_park_left(s_fifo_getoff == s_park_off);
 
+        if ((w & 0xFFFF0000u) == 0xFEAC0000u) {   /* (renderer port) direct records: the marker + its check word */
+            const u32 ea2 = gcm_io2ea(s_fifo_getoff + 4u);
+            const u32 p2 = ea2 ? vm_read32(ea2) : 0u;
+            const int g1 = (w & 0x8000u) != 0;
+            const u32* rr = g1 ? s_pxg_ring : s_pxn_ring;
+            if (ea2 && rr[p2 & (PXN_N - 1u)] == p2 && (int32_t)(__atomic_load_n(g1 ? &s_pxg_head : &s_pxn_head, __ATOMIC_ACQUIRE) - p2) > 0) {
+                { static int k; if (k < 60 && s_pxn_dbg) { k++; fprintf(stderr, "[pxn-dbg] apply n=%u at io %08X (call ret %08X)\n", (w >> 2) & 0x3FFFu, s_fifo_getoff, s_fifo_calloff); } }
+                pxn_apply((w >> 2) & 0x3FFFu, p2, split);
+                s_fifo_getoff += 8;
+                s_frame_bytes += 8; s_walk_bytes += 8;
+                continue;
+            }
+        }
         if ((w & 0xFFFF0000u) == 0xFEAD0000u) {
             /* lv1 driver flip: statically-linked libgcm cellGcmSetFlip writes
              * this word into the FIFO instead of calling any import. Fire the
@@ -3610,6 +3933,12 @@ static int gcm_win_extend(u32 ctx_ea, u32 begin, u32 current)
 
 void cellGcm_fifo_recycle(u32 ctx_ea)
 {
+    /* the title calls this for its side buffers too (the blocks it builds and replays): the ring is the
+     * largest region the callback has named */
+    if (ctx_ea && !s_pxn_cap) { const u32 lo = vm_read32(ctx_ea), hi = vm_read32(ctx_ea + 4);
+                                if (hi > lo && hi - lo >= (1u << 20) && hi - lo > s_pxn_ring_hi - s_pxn_ring_lo) {   /* (side buffers are smaller) */ s_pxn_ring_lo = lo; s_pxn_ring_hi = hi;
+                                    __atomic_store_n(&s_pxn_main_ctx, ctx_ea, __ATOMIC_RELEASE);
+                                    if (pxn_mode()) fprintf(stderr, "[pxn] the ring: ctx %08X, %08X..%08X\n", ctx_ea, lo, hi); } }
     s_recycle_full = 0;
     if (!ctx_ea) return;
     u32 begin   = vm_read32(ctx_ea + 0x0);

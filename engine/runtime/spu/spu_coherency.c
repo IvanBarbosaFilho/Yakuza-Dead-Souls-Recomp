@@ -642,6 +642,7 @@ static __declspec(thread) int t_ppu_slot = -1;
 static __thread int t_ppu_slot = -1;
 #endif
 
+static unsigned char s_ppu_hint[SPU_COH_BITMAP_SZ];   /* lines a PPU thread has ever reserved (never cleared) */
 static void ppu_resv_clear(uint32_t line, int except)
 {
     /* The writer's half of the Dekker pair in spu_coh_ppu_reserve: the
@@ -651,6 +652,11 @@ static void ppu_resv_clear(uint32_t line, int except)
      * published its reservation and then read the line can miss both the
      * store and the break. A release store (RESV_DROP) orders nothing here. */
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    /* (Dead Souls, 2026-12-01) a line no PPU thread ever reserved has no record to clear: skip the walk
+     * (5.7% of the main thread in the heavy map). spu_coh_ppu_reserve sets the line's hint (seq_cst)
+     * before it publishes its record, and this reads it after the fence above: a reserver this test
+     * misses comes later in the total order, so its own read of the line sees the caller's store. */
+    if (!((__atomic_load_n(&s_ppu_hint[(line >> 7) >> 3], __ATOMIC_ACQUIRE) >> ((line >> 7) & 7)) & 1u)) return;
     const int hi = __atomic_load_n(&s_ppu_resv_hi, __ATOMIC_ACQUIRE);
     for (int i = 0; i < hi; i++) {
         if (i == except) continue;
@@ -664,6 +670,8 @@ static void ppu_resv_clear(uint32_t line, int except)
 void spu_coh_ppu_reserve(uint32_t ea)
 {
     coh_mark_line(ea);
+    { const uint32_t ln = ea >> 7; if (!((__atomic_load_n(&s_ppu_hint[ln >> 3], __ATOMIC_RELAXED) >> (ln & 7)) & 1u))
+          __atomic_fetch_or(&s_ppu_hint[ln >> 3], (unsigned char)(1u << (ln & 7)), __ATOMIC_SEQ_CST); }
     if (t_ppu_slot < 0) {
         for (int i = 0; i < SPU_COH_MAX_PPU; i++) {
             uint32_t z = 0;
@@ -878,6 +886,11 @@ void spu_coh_notify_write_except(uint32_t ea, const void* self)
 }
 
 static void notify_spus(uint32_t line);
+/* (2026-12-01) PS3_SPU_PARK_WATCH_SRC: "ppu" (default) = a watched line wakes a parked SPU only when the PPU
+ * wrote it (the job posts the main thread then waits for); "all" = any writer. With "all" every kernel's own
+ * workload bookkeeping on SPURS line 0 woke every other parked kernel (a wake storm: +75% CPU in the menu). */
+static _Thread_local int t_pw_from_ppu;
+static int s_pw_src_all = -1;
 
 void spu_coh_notify_write(uint32_t ea)
 {
@@ -983,7 +996,9 @@ void spu_coh_notify_write_from_ppu(uint32_t ea)
         }
         split_count(0);
     }
+    t_pw_from_ppu = 1;
     notify_spus(ea & ~127u);
+    t_pw_from_ppu = 0;
 }
 
 /* (Dead Souls) DS_SPURS_STAT=1: the SPURS profiler (phase 1 of the SPURS HLE). A host thread samples
@@ -1159,6 +1174,7 @@ int spu_coh_park_watch(spu_context* ctx, const uint32_t* lines, int n)
     static int on = -1;
     if (__builtin_expect(on < 0, 0)) { const char* e = getenv("PS3_SPU_PARK_WATCH"); on = !(e && *e == '0'); }
     if (!on) return -1;
+    if (__builtin_expect(s_pw_src_all < 0, 0)) { const char* e = getenv("PS3_SPU_PARK_WATCH_SRC"); s_pw_src_all = e && !strcmp(e, "all"); }
     /* live A/B: the file $PS3_SPU_PARK_WATCH_OFF (run.sh: work/parkwatch_off) present = off; looked at every ~0.5 s */
     { static const char* off_path; static int off_now; static _Atomic unsigned long long next_ns;
       if (!off_path) { const char* e = getenv("PS3_SPU_PARK_WATCH_OFF"); off_path = e && *e ? e : ""; }
@@ -1244,7 +1260,7 @@ static void notify_spus(uint32_t line)
              * straggling store costs latency and not the wakeup itself.
              * PS3_SPU_WAKE_DEFER: issued once this thread drops its stripes. */
             coh_wake(c);
-        } else {
+        } else if (t_pw_from_ppu || s_pw_src_all > 0) {
             const int pn = __atomic_load_n(&s_pw_n[i], __ATOMIC_ACQUIRE);
             for (int k = 0; k < pn; k++)
                 if (s_pw_line[i][k] == line) { __atomic_add_fetch(&s_pw_wakes, 1ul, __ATOMIC_RELAXED); pw_note(line, c); coh_wake(c); break; }
@@ -1317,3 +1333,7 @@ __attribute__((visibility("default"))) void spu_coh_dump_contexts(const char* wh
                 c->event_status, c->event_mask, c->coh_parked, c->int_enable, c->stop_request, c->status);
     }
 }
+/* (Dead Souls 2026-12-01) the native job-chain runner borrows the identity (SPU group / id) of a real SPURS SPU
+ * context so the events its jobs send reach the same lv2 queue: the registered contexts, read-only. */
+int spu_coh_ctx_count(void) { return COH_CTX_HI(); }
+spu_context* spu_coh_ctx_at(int i) { return (i >= 0 && i < SPU_COH_MAX_CTX) ? __atomic_load_n(&s_coh_ctxs[i], __ATOMIC_ACQUIRE) : NULL; }

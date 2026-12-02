@@ -55,7 +55,10 @@
 #define JR_SEP_S "/"
 #endif
 
-PS3_MV_DEF(volatile int, g_spu_jobrec_mode, , = 0)   /* (slim split) the game module's copy once bound: ps3_module_vars.h */
+PS3_MV_DEF(volatile int, g_spu_jobrec_mode, , = 0)
+volatile int g_spu_jobrec_learn = 0;
+static int s_cs_on;   /* the job census (below) */
+static void cs_note(uint32_t bea, uint64_t ns, int native);   /* SPU_JR_HOOKS (spu_jobrec.h): on while the runner learns, i.e. while the chain is emulated */   /* (slim split) the game module's copy once bound: ps3_module_vars.h */
 
 extern void spu_indirect_branch(spu_context* ctx);
 extern void spu_drain_call(spu_context* ctx, uint32_t return_pc);
@@ -498,6 +501,17 @@ __attribute__((constructor)) static void jr_init(void)
         fprintf(stderr, "[jobrec] function recording armed (%d function(s)); hooks on only while recording\n", s_fn_n);
     }
     if ((mode & SPU_JOBREC_RECORD) && !s_fn_n && jr_raw_trigger_arm(mode)) mode = 0;
+    { const char* nc = getenv("DS_NATIVE_CHAIN");   /* the runner's shape learning: a cheap job-entry test per branch */
+      if (nc && *nc == '1' && !(mode & SPU_JOBREC_REPLAY) && !getenv("DS_NC_NOLEARN")) g_spu_jobrec_learn = 1;
+      const char* cs = getenv("DS_JOB_CENSUS");
+      s_cs_on = (cs && *cs == '1') || (nc && *nc == '1' && !(cs && *cs == '0'));
+      if (s_cs_on && !(mode & SPU_JOBREC_REPLAY)) g_spu_jobrec_learn = 1;
+      const char* ns = getenv("DS_NATIVE_SHADOW");   /* the native jobs' check runs at the job entries too */
+      if (ns && *ns == '1' && !(mode & SPU_JOBREC_REPLAY)) g_spu_jobrec_learn = 1;
+      const char* tcs = getenv("DS_TASK_CENSUS");    /* the task-service census rides the same hooks */
+      if (tcs && *tcs == '1' && !(mode & SPU_JOBREC_REPLAY)) g_spu_jobrec_learn = 1;
+      const char* nl = getenv("DS_NATIVE_JOBS");     /* ... and the native jobs themselves */
+      if (nl && *nl == '1' && !(mode & SPU_JOBREC_REPLAY)) g_spu_jobrec_learn = 1; }
     g_spu_jobrec_mode = mode;
     gst_init();
     ibseg_init();
@@ -796,9 +810,876 @@ static void jr_call_job(spu_context* ctx, uint32_t ret)
 
 static int s_ds_raw_wanted = -1;   /* (Dead Souls) any of the raw job images 161..166 recorded? */
 int spu_jobrec_fn_call(spu_context* ctx, int img, uint32_t addr);   /* (Dead Souls) below: the indirect-branch segments call it */
+
+/* (Dead Souls 2026-12-01, the native job-chain runner, step 1) DS_JOBENV_CHECK=1 (with PS3_JOBSTAT=1 PS3_JOBREC_DS=1):
+ * at every raw job start, check the rules a native runner would use to BUILD the job's local store from its
+ * descriptor alone against the local store the emulated SPURS job chain prepared:
+ *   r3 = 0x4940 (the job context), r4 = the descriptor copy, r5 = -1, r6 = r4 + 0x28;
+ *   ctx +0x2C = the descriptor's EA and the copy equals guest memory there (0x80 B);
+ *   ctx +0x00 = the io buffer: the DMA-list inputs (descriptor +0x30: {size, ea} pairs) packed in order, each
+ *              rounded up to 16 B (also tried: no rounding); ctx +0x18 = n_inputs << 16 | has_cache;
+ *   ctx +0x04 = the cache buffer: the cache entry (descriptor +0x40/+0x44 when +0x24 == 8) equal to guest memory;
+ *   ctx +0x20 = the stack base, r1 = base + 0x1FD0.
+ * Counts every 5 s; the first mismatches of each kind in full. */
+static uint32_t jr_lsw(const spu_context* c, uint32_t a) { uint32_t v; memcpy(&v, c->ls + (a & SPU_LS_MASK), 4); return __builtin_bswap32(v); }
+static void jr_ds_jobenv_check(spu_context* ctx, int img, uint32_t pc)
+{
+    enum { K_JOBS, K_REGS, K_DESC, K_IN16, K_INPACK, K_INBAD, K_CACHE, K_CACHEBAD, K_CTX18, K_STACK, K_BINOK, K_N };
+    static const char* nm[K_N] = { "jobs", "regs bad", "desc ok", "inputs ok (16-aligned)", "inputs ok (packed)", "inputs bad",
+                                   "cache ok", "cache bad", "ctx+18 bad", "stack bad", "binary pristine" };
+    static _Atomic unsigned long cnt[K_N]; static _Atomic int bad_logged[K_N]; static unsigned long long t0;
+    cnt[K_JOBS]++;
+    const uint32_t r1 = ctx->gpr[1]._u32[0], r3 = ctx->gpr[3]._u32[0] & SPU_LS_MASK, r4 = ctx->gpr[4]._u32[0] & SPU_LS_MASK;
+    const uint32_t r5 = ctx->gpr[5]._u32[0], r6 = ctx->gpr[6]._u32[0] & SPU_LS_MASK;
+    #define JE_BAD(k, ...) do { cnt[k]++; if (bad_logged[k] < 5) { bad_logged[k]++; fprintf(stderr, "[jobenv] img %d %s: ", img, nm[k]); fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } } while (0)
+    if (r3 != 0x4940u || r5 != 0xFFFFFFFFu || r6 != r4 + 0x28u) JE_BAD(K_REGS, "r3 %05X r4 %05X r5 %08X r6 %05X", r3, r4, r5, r6);
+    const uint32_t c = r3;
+    const uint32_t dea = jr_lsw(ctx, c + 0x2C);
+    if (dea >= 0x10000u && !memcmp(ctx->ls + r4, vm_base + dea, 0x80)) cnt[K_DESC]++;
+    else JE_BAD(K_DESC, "descriptor copy at %05X != guest %08X", r4, dea);
+    const uint32_t nl = (jr_lsw(ctx, r4 + 8) & 0xFFFFu) / 8u, io = jr_lsw(ctx, c) & SPU_LS_MASK;
+    int ok16 = 1, okp = 1; uint32_t o16 = 0, op = 0;
+    for (uint32_t k = 0; k < nl && k < 8; k++) {
+        const uint32_t sz = jr_lsw(ctx, r4 + 0x30 + 8 * k), ea = jr_lsw(ctx, r4 + 0x34 + 8 * k);
+        if (!sz || ea < 0x10000u) continue;
+        if (io + o16 + sz > SPU_LS_SIZE || memcmp(ctx->ls + io + o16, vm_base + ea, sz)) ok16 = 0;
+        if (io + op + sz > SPU_LS_SIZE || memcmp(ctx->ls + io + op, vm_base + ea, sz)) okp = 0;
+        o16 += (sz + 15u) & ~15u; op += sz;
+    }
+    if (ok16) cnt[K_IN16]++;
+    if (okp) cnt[K_INPACK]++;
+    if (!ok16 && !okp) JE_BAD(K_INBAD, "io %05X n %u first {%X@%08X}", io, nl, jr_lsw(ctx, r4 + 0x30), jr_lsw(ctx, r4 + 0x34));
+    const int has_cache = jr_lsw(ctx, r4 + 0x24) == 8u;
+    if (has_cache) {
+        const uint32_t csz = jr_lsw(ctx, r4 + 0x40), cea = jr_lsw(ctx, r4 + 0x44), cb = jr_lsw(ctx, c + 4) & SPU_LS_MASK;
+        if (cb + csz <= SPU_LS_SIZE && cea >= 0x10000u && !memcmp(ctx->ls + cb, vm_base + cea, csz)) cnt[K_CACHE]++;
+        else JE_BAD(K_CACHEBAD, "cache buf %05X size %X ea %08X", cb, csz, cea);
+    }
+    if (jr_lsw(ctx, c + 0x18) != ((nl << 16) | (uint32_t)has_cache)) JE_BAD(K_CTX18, "ctx+18 %08X n %u cache %d", jr_lsw(ctx, c + 0x18), nl, has_cache);
+    if (r1 != (jr_lsw(ctx, c + 0x20) + 0x1FD0u)) JE_BAD(K_STACK, "r1 %05X base %05X", r1, jr_lsw(ctx, c + 0x20));
+    { const uint32_t bea = jr_lsw(ctx, r4 + 4), bsz = (jr_lsw(ctx, r4 + 8) >> 16) * 16u;
+      if (bsz && pc + bsz <= SPU_LS_SIZE && !memcmp(ctx->ls + pc, vm_base + bea, bsz)) cnt[K_BINOK]++; }
+    const unsigned long long now = jr_ms_now();
+    if (!t0) t0 = now;
+    if (now - t0 >= 5000) { t0 = now;
+        fprintf(stderr, "[jobenv] 5 s:"); for (int k = 0; k < K_N; k++) fprintf(stderr, " %s %lu%s", nm[k], (unsigned long)cnt[k], k + 1 < K_N ? "," : "\n");
+        for (int k = 0; k < K_N; k++) cnt[k] = 0; }
+    #undef JE_BAD
+}
+
+
+/* ------------------------------------------------------------------------- */
+/* (Dead Souls 2026-12-01) native job-chain runner, step 3: SHADOW mode (DS_SHADOW=1, with PS3_JOBSTAT=1
+ * PS3_JOBREC_DS=1). At each raw job start the emulated SPURS is about to run, the same job first runs in a
+ * private context built from the descriptor alone (the step-1 rules): pristine binary at 0x4C00 (by DMA, so the
+ * overlay bookkeeping registers it), the job context at 0x4940 (the real one's words, with this layout's
+ * pointers), the descriptor at 0x3F700, the inputs packed in the io buffer, the cache entry, a stack at 0x30000.
+ * Its PUTs go to a scratch list (GETs read guest memory, atomics are faked); after the real job, every scratch PUT
+ * is compared with what the real job left in guest memory. "[shadow]" counts every 5 s, first mismatches in full. */
+#define SH_IO   0xE400u
+#define SH_STK  0x30000u
+#define SH_DESC 0x3F700u
+static _Thread_local int t_sh_on;
+static int s_sh_img;   /* the shadowed job's image (161..166) */
+static _Thread_local spu_context* t_sh_ctx;
+enum { SH_MAXPUT = 64, SH_BUF = 0x30000 };
+static uint32_t t_sh_n, t_sh_used, t_sh_atom, t_sh_over;   /* filled by the shadow worker, read by the game thread */
+static uint32_t t_sh_ea[SH_MAXPUT], t_sh_sz[SH_MAXPUT], t_sh_off[SH_MAXPUT];
+static uint8_t* t_sh_buf;
+static spu_context* s_sh_ctx;   /* the one shadow context (one shadow job at a time, s_sh_mu) */
+static uint32_t s_sh_ret;
+static pthread_mutex_t s_sh_mu = PTHREAD_MUTEX_INITIALIZER, s_sh_wmu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t s_sh_cv = PTHREAD_COND_INITIALIZER;
+static int s_sh_go, s_sh_done;
+static _Atomic unsigned long s_sh_jobs, s_sh_ok, s_sh_bad, s_sh_noput, s_sh_atom, s_sh_over, s_sh_skip, s_sh_puts;
+static _Atomic int s_sh_logged;
+static int jr_sh_dma(spu_context* ctx, uint32_t lsa, uint64_t ea, uint32_t size, uint32_t cmd, int* rc)
+{
+    if (!mfc_is_put(cmd)) return 0;                       /* GETs: the normal path, from guest memory */
+    const uint32_t l = lsa & SPU_LS_MASK, n = size > SPU_LS_SIZE - l ? SPU_LS_SIZE - l : size;
+    if (t_sh_n >= SH_MAXPUT || t_sh_used + n > SH_BUF) { t_sh_over++; *rc = 0; return 1; }
+    t_sh_ea[t_sh_n] = (uint32_t)ea; t_sh_sz[t_sh_n] = n; t_sh_off[t_sh_n] = t_sh_used;
+    memcpy(t_sh_buf + t_sh_used, ctx->ls + l, n);
+    t_sh_used += (n + 15u) & ~15u; t_sh_n++;
+    *rc = 0;
+    return 1;
+}
+static _Thread_local int t_jr_memcpy;   /* the runner preparing a native job: plain copies (no SPU DMA bookkeeping) */
+static void jr_sh_get(spu_context* c, uint32_t lsa, uint32_t ea, uint32_t size)
+{
+    if (t_jr_memcpy) { memcpy(c->ls + (lsa & SPU_LS_MASK), vm_base + ea, (size + 15u) & ~15u); return; }
+    for (uint32_t o = 0; o < size; o += 0x4000u) {
+        const uint32_t n = size - o > 0x4000u ? 0x4000u : size - o;
+        mfc_do_transfer_raw(c, lsa + o, ea + o, (n + 15u) & ~15u, 0x40);
+    }
+}
+static void jr_sh_entry(spu_context* ctx)
+{
+    ctx->host_depth = 0;
+    jr_call_job(ctx, s_sh_ret);
+}
+static void* jr_sh_worker(void* arg)
+{
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&s_sh_wmu);
+        while (!s_sh_go) pthread_cond_wait(&s_sh_cv, &s_sh_wmu);
+        s_sh_go = 0;
+        pthread_mutex_unlock(&s_sh_wmu);
+        t_sh_on = 1; t_sh_ctx = s_sh_ctx;
+        spu_run_with_halt(jr_sh_entry, s_sh_ctx);
+        t_sh_on = 0;
+        pthread_mutex_lock(&s_sh_wmu); s_sh_done = 1; pthread_cond_broadcast(&s_sh_cv); pthread_mutex_unlock(&s_sh_wmu);
+    }
+    return NULL;
+}
+static int jr_sh_worker_start(uint32_t spu_id)
+{
+    static int started = 0; static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+    if (__atomic_load_n(&started, __ATOMIC_ACQUIRE)) return started > 0;
+    pthread_mutex_lock(&m);
+    if (!started) {
+        s_sh_ctx = (spu_context*)_aligned_malloc(sizeof(spu_context), 64);
+        spu_context_init(s_sh_ctx, spu_id);
+        t_sh_buf = (uint8_t*)malloc(SH_BUF);
+        pthread_t th;
+        const int ok = s_sh_ctx && t_sh_buf && pthread_create(&th, NULL, jr_sh_worker, NULL) == 0;
+        if (ok) pthread_detach(th);
+        fprintf(stderr, "[shadow] worker %s\n", ok ? "started" : "FAILED");
+        __atomic_store_n(&started, ok ? 1 : -1, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&m);
+    return started > 0;
+}
+
+/* ---- a job's local store from its descriptor alone (shared by the shadow executor and the native runner, so
+ * what the shadow verifies is what the runner runs). CellSpursJob header: +0x04 binary EA, +0x08 binary size
+ * (16-byte units) | DMA-list bytes, +0x10 use-in/out-buffer, +0x14 in/inout size, +0x18 out size, +0x1C stack |
+ * scratch (16-byte units), +0x24 cache-list bytes; the input list at +0x30, the cache list right after it.
+ * Context at 0x4940: +0x00 io buffer (inputs packed, 16-aligned), +0x04.. one word per cache buffer, +0x18
+ * inputs << 16 | caches, +0x1C scratch (only when the job asks for one), +0x20 stack base, +0x2C descriptor EA,
+ * +0x34 0x80. Registers: r1 stack, r3 0x4940, r4 descriptor, r5 -1, r6 descriptor + 0x28, r7 0x13001300.
+ * The menu's shapes (one cache, no scratch, default stack) are the verified part; the rest of the rule is the
+ * kernel's (libsre_body_2A180 0x2104..0x2330) as read, verified per shape by the shadow before the runner uses it.
+ * Returns 0 for a descriptor it cannot lay out. */
+#define SH_SCR 0x32000u
+static inline uint32_t env_be(uint32_t ea) { uint32_t v; memcpy(&v, vm_base + ea, 4); return __builtin_bswap32(v); }
+static int nc_env(spu_context* c, uint32_t dea, uint32_t* bea_out, uint32_t* bsz_out)
+{
+    const uint32_t bea = env_be(dea + 4), w2 = env_be(dea + 8), bsz = (w2 >> 16) * 16u, dl = w2 & 0xFFFFu, nl = dl / 8u;
+    const uint32_t cl = env_be(dea + 0x24), nc = cl / 8u, stk = env_be(dea + 0x1C);
+    const uint32_t stack_sz = (stk >> 16) ? (stk >> 16) * 16u : 0x2000u, scr_sz = (stk & 0xFFFFu) * 16u;
+    uint32_t dsz = (0x30u + dl + cl + 15u) & ~15u; if (dsz < 0x80u) dsz = 0x80u;
+    if (!bsz || 0x4C00u + bsz > 0x3F400u || (dl & 7u) || (cl & 7u) || nc > 5 || SH_DESC + dsz > 0x40000u) return 0;
+    uint32_t io_sz = 0;
+    for (uint32_t k = 0; k < nl; k++) { const uint32_t sz = env_be(dea + 0x30 + 8 * k); if (sz > 0x20000u) return 0; io_sz += (sz + 15u) & ~15u; }
+    const uint32_t io_cap = env_be(dea + 0x14) > io_sz ? env_be(dea + 0x14) : io_sz, out = env_be(dea + 0x18);
+    uint32_t csum = 0;
+    for (uint32_t j = 0; j < nc; j++) csum += (env_be(dea + 0x30 + dl + 8 * j) + 0x7Fu) & ~0x7Fu;
+    /* the layout: the menu-verified fixed one (io 0xE400, caches after, scratch 0x32000, stack 0x30000, 8 KB)
+     * when the job fits it; else packed after the binary up to 0x3F400 (io, caches, scratch, stack) */
+    uint32_t io, cache, scr, stack; int kernel_layout = 0;
+    if (0x4C00u + bsz <= SH_IO && stack_sz == 0x2000u && !scr_sz &&   /* scratch or another stack size: the kernel layout */
+        ((SH_IO + io_cap + out + 0x7Fu) & ~0x7Fu) + csum <= SH_STK) {
+        io = SH_IO; cache = (SH_IO + io_cap + out + 0x7Fu) & ~0x7Fu; scr = SH_SCR; stack = SH_STK;
+        if (stack_sz < 0x2000u) stack = SH_STK + 0x2000u - stack_sz;   /* r1 stays at base + size - 0x30 */
+    } else {
+        /* the kernel's layout (read from the heavy map's jobs, 2026-12-01): 1 KB blocks after the binary -- the io
+         * buffer, each cache buffer, then ONE region with the scratch at its base and the stack above it:
+         * ctx+0x20 = the region's base, ctx+0x1C = 0, r1 = base + scratch + stack - 0x30 */
+        #define K1(x) (((x) + 0x3FFu) & ~0x3FFu)
+        io = K1(0x4C00u + bsz);
+        cache = io + K1(io_cap + out);
+        uint32_t cs = 0; for (uint32_t j = 0; j < nc; j++) cs += K1(env_be(dea + 0x30 + dl + 8 * j));
+        stack = cache + cs; scr = 0;
+        #undef K1
+        if (stack + scr_sz + stack_sz > 0x3F400u) return 0;
+        kernel_layout = 1;
+    }
+    #define NC_W(a, v) do { const uint32_t _v = __builtin_bswap32((uint32_t)(v)); memcpy(c->ls + (a), &_v, 4); } while (0)
+    memset(c->ls + 0x4940u, 0, 0x40);
+    NC_W(0x4940u + 0x00, io);
+    for (uint32_t j = 0; j < nc; j++) {
+        const uint32_t csz = env_be(dea + 0x30 + dl + 8 * j), cea = env_be(dea + 0x34 + dl + 8 * j);
+        NC_W(0x4940u + 4 + 4 * j, cache);
+        if (csz && cea >= 0x10000u) jr_sh_get(c, cache, cea, csz);
+        cache = kernel_layout ? ((cache + csz + 0x3FFu) & ~0x3FFu) : ((cache + csz + 0x7Fu) & ~0x7Fu);
+    }
+    NC_W(0x4940u + 0x18, (nl << 16) | nc);
+    if (scr_sz && !kernel_layout) NC_W(0x4940u + 0x1C, scr);
+    NC_W(0x4940u + 0x20, stack); NC_W(0x4940u + 0x2C, dea); NC_W(0x4940u + 0x34, 0x80);
+    #undef NC_W
+    jr_sh_get(c, SH_DESC, dea, dsz);
+    uint32_t o = 0;
+    for (uint32_t k = 0; k < nl; k++) {
+        const uint32_t sz = env_be(dea + 0x30 + 8 * k), ea = env_be(dea + 0x34 + 8 * k);
+        if (sz && ea >= 0x10000u) jr_sh_get(c, io + o, ea, sz);
+        o += (sz + 15u) & ~15u;
+    }
+    memset(c->gpr, 0, sizeof c->gpr);
+    for (int k = 0; k < 4; k++) c->gpr[5]._u32[k] = 0xFFFFFFFFu;
+    const uint32_t r1 = kernel_layout ? stack + scr_sz + stack_sz - 0x30u : stack + stack_sz - 0x30u;
+    if (kernel_layout) {   /* the frame the kernel leaves at r1: back chain, stack size - 16, region size + 32, 32 */
+        const uint32_t fr[4] = { __builtin_bswap32(r1 + 0x20u), __builtin_bswap32(stack_sz - 0x10u),
+                                 __builtin_bswap32(scr_sz + stack_sz + 0x20u), __builtin_bswap32(0x20u) };
+        memcpy(c->ls + r1, fr, 16);
+    }
+    c->gpr[1]._u32[0] = r1; c->gpr[3]._u32[0] = 0x4940u; c->gpr[4]._u32[0] = SH_DESC;
+    c->gpr[6]._u32[0] = SH_DESC + 0x28u; c->gpr[7]._u32[0] = 0x13001300u;
+    *bea_out = bea; *bsz_out = bsz;
+    return 1;
+}
+
+/* the runner's shape bookkeeping (defined with the runner): the shadow learns the shapes it has not verified */
+static int nc_learn_want(uint32_t dea);              /* -1: no; else the learning slot */
+static void nc_learn_result(int slot, int ok);
+static int nc_learn_first(int slot);                 /* 1: no result for this shape yet */
+static int s_sh_dead;                                /* a shadow run never came back: no more shadows */
+static int s_nc_state;
+static uint32_t s_sh_ovl_ea[32]; static uint8_t s_sh_ovl[32][128]; static int s_sh_ovl_cap[32], s_sh_novl;   /* the shadow's own lock lines */
+static int s_sh_learn = -1; static uint32_t s_sh_eoff;
+static int jr_ds_shadow_run(spu_context* real, int img, uint32_t pc, uint32_t ret)
+{
+    static int on = -1; if (__builtin_expect(on < 0, 0)) {
+        const char* nc = getenv("DS_NATIVE_CHAIN");
+        on = getenv("DS_SHADOW") ? 1 : (nc && *nc == '1') ? 2 : 0; }
+    if (!on || s_sh_dead) return 0;
+    int learn = -1;
+    if (on == 2) {   /* with the runner: only while the chain is emulated, only shapes not verified yet */
+        if (s_nc_state == 1 || s_nc_state == 2) return 0;
+        const uint32_t dea0 = jr_lsw(real, 0x4940u + 0x2C);
+        if (dea0 < 0x10000u || (learn = nc_learn_want(dea0)) < 0) return 0;
+    }
+    s_sh_img = img;
+    s_sh_jobs++;
+    const uint32_t r4 = real->gpr[4]._u32[0] & SPU_LS_MASK;
+    const uint32_t dea = jr_lsw(real, 0x4940u + 0x2C);
+    const uint32_t bea = jr_lsw(real, r4 + 4), bsz = (jr_lsw(real, r4 + 8) >> 16) * 16u;
+    const uint32_t nl = (jr_lsw(real, r4 + 8) & 0xFFFFu) / 8u, has_cache = jr_lsw(real, r4 + 0x24) == 8u;
+    if (real->gpr[3]._u32[0] != 0x4940u || !bsz || 0x4C00u + bsz > 0x3F400u || dea < 0x10000u) { s_sh_skip++; return 0; }
+    if (!jr_sh_worker_start(real->spu_id)) { s_sh_skip++; return 0; }
+    pthread_mutex_lock(&s_sh_mu);   /* held until jr_ds_shadow_compare */
+    spu_context* sh = s_sh_ctx;
+    sh->image_id = real->image_id; sh->resident_ovl = real->resident_ovl; sh->resident_task = real->resident_task;
+    sh->code_base = 0x4C00u; sh->host_depth = 0; sh->irq_saved = 0; sh->int_enable = 0;
+    sh->event_mask = 0; sh->event_status = 0;
+    t_sh_n = 0; t_sh_used = 0; t_sh_atom = 0; t_sh_over = 0; s_sh_novl = 0;
+    /* the binary, pristine, every job (its runtime initialises itself each time) */
+    jr_sh_get(sh, 0x4C00u, bea, bsz);
+    for (uint32_t o = 0; o < bsz; o += 0x4000u)   /* the raw DMA skips the overlay bookkeeping: register the code */
+        spu_overlay_note_get(sh, bea + o, sh->ls + 0x4C00u + o, bsz - o > 0x4000u ? 0x4000u : bsz - o);
+    { uint32_t b2, s2;
+      if (!nc_env(sh, dea, &b2, &s2)) { s_sh_skip++; pthread_mutex_unlock(&s_sh_mu); return 0; }
+      for (int k = 0; k < 4; k++) sh->gpr[0]._u32[k] = real->gpr[0]._u32[k]; }
+    /* the entry relative to where THIS job's binary sits in the real local store (its head matches there:
+     * jr_ds_job_at's rule), not to code_base -- a dsjb loaded at 0xE400 while code_base is 0x4C00 */
+    uint32_t eoff = 0xFFFFFFFFu;
+    { static const uint32_t offs[] = { 0x0u, 0x2Cu, 0x3Cu };
+      for (unsigned k = 0; k < 3 && eoff == 0xFFFFFFFFu; k++)
+          if (pc >= offs[k] && pc - offs[k] + 16 <= SPU_LS_SIZE && !memcmp(real->ls + pc - offs[k], vm_base + bea, 16)) eoff = offs[k]; }
+    if (eoff == 0xFFFFFFFFu) { s_sh_skip++; pthread_mutex_unlock(&s_sh_mu); return 0; }
+    s_sh_learn = learn; s_sh_eoff = eoff;
+    sh->pc = 0x4C00u + eoff;
+    { static unsigned long eo[8][4]; static unsigned long ntot;   /* entry offsets per image: 0, 0x2C, 0x3C, other */
+      const uint32_t off = eoff; const int ii = img - 161;
+      if (ii >= 0 && ii < 8) eo[ii][off == 0 ? 0 : off == 0x2C ? 1 : off == 0x3C ? 2 : 3]++;
+      if (!(++ntot % 20000)) for (int i = 0; i < 6; i++) if (eo[i][0] + eo[i][1] + eo[i][2] + eo[i][3])
+          fprintf(stderr, "[shadow] entry offsets img %d: +0 %lu, +2C %lu, +3C %lu, other %lu\n", 161 + i, eo[i][0], eo[i][1], eo[i][2], eo[i][3]); }
+    if (learn >= 0 && nc_learn_first(learn)) {   /* a new shape: the real job's environment next to ours */
+        char b[1200]; int o = 0;
+        o += snprintf(b + o, sizeof b - o, "[nchain-env] desc %08X pc real %05X (entry +%X)  r0 %05X/%05X r1 %05X/%05X r3 %05X r4 %05X/%05X r5 %08X r6 %05X/%05X r7 %08X\n",
+                      jr_lsw(real, 0x4940u + 0x2C), pc, eoff, real->gpr[0]._u32[0], sh->gpr[0]._u32[0], real->gpr[1]._u32[0], sh->gpr[1]._u32[0],
+                      real->gpr[3]._u32[0], real->gpr[4]._u32[0], sh->gpr[4]._u32[0], real->gpr[5]._u32[0], real->gpr[6]._u32[0], sh->gpr[6]._u32[0], real->gpr[7]._u32[0]);
+        o += snprintf(b + o, sizeof b - o, "[nchain-env]   ctx real:"); for (int k = 0; k < 16; k++) o += snprintf(b + o, sizeof b - o, " %08X", jr_lsw(real, 0x4940u + 4 * k));
+        o += snprintf(b + o, sizeof b - o, "\n[nchain-env]   ctx ours:"); for (int k = 0; k < 16; k++) o += snprintf(b + o, sizeof b - o, " %08X", jr_lsw(sh, 0x4940u + 4 * k));
+        o += snprintf(b + o, sizeof b - o, "\n[nchain-env]   desc:"); for (int k = 0; k < 16; k++) o += snprintf(b + o, sizeof b - o, " %08X", jr_lsw(real, real->gpr[4]._u32[0] + 4 * k));
+        o += snprintf(b + o, sizeof b - o, "\n[nchain-env]   r1 frame real:"); for (int k = 0; k < 8; k++) o += snprintf(b + o, sizeof b - o, " %08X", jr_lsw(real, real->gpr[1]._u32[0] + 4 * k));
+        fprintf(stderr, "%s\n", b);
+    }
+    s_sh_ret = ret;
+    pthread_mutex_lock(&s_sh_wmu); s_sh_done = 0; s_sh_go = 1; pthread_cond_broadcast(&s_sh_cv);
+    {   /* a shadow that does not come back (a job waiting on a counter only real atomics would move): give up */
+        struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl);
+        dl.tv_nsec += 200 * 1000000L; if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
+        while (!s_sh_done) if (pthread_cond_timedwait(&s_sh_cv, &s_sh_wmu, &dl) != 0 && !s_sh_done) break;
+    }
+    if (!s_sh_done) {
+        s_sh_dead = 1;
+        pthread_mutex_unlock(&s_sh_wmu);
+        if (learn >= 0) nc_learn_result(learn, 0);
+        g_spu_jobrec_learn = 0;
+        fprintf(stderr, "[shadow] a shadow run (desc %08X) did not finish in 200 ms: given up, no more shadow runs this session\n", dea);
+        pthread_mutex_unlock(&s_sh_mu);
+        return 0;
+    }
+    pthread_mutex_unlock(&s_sh_wmu);
+    s_sh_atom += t_sh_atom; s_sh_over += t_sh_over;
+    return 1;
+}
+static void jr_ds_shadow_compare(void)
+{
+    int bad = 0;
+    if (!t_sh_n) { s_sh_noput++; bad = 1; }   /* every real job PUTs its descriptor back: no PUT = the shadow failed */
+    for (uint32_t k = 0; k < t_sh_n; k++) {
+        s_sh_puts++;
+        if (memcmp(vm_base + t_sh_ea[k], t_sh_buf + t_sh_off[k], t_sh_sz[k])) {
+            bad = 1;
+            if (s_sh_logged < 12) { s_sh_logged++;
+                uint32_t i = 0; while (i < t_sh_sz[k] && vm_base[t_sh_ea[k] + i] == t_sh_buf[t_sh_off[k] + i]) i++;
+                fprintf(stderr, "[shadow] PUT %u/%u to %08X size %X differs at +%X (guest %02X shadow %02X)\n",
+                        k + 1, t_sh_n, t_sh_ea[k], t_sh_sz[k], i, vm_base[t_sh_ea[k] + i], t_sh_buf[t_sh_off[k] + i]); }
+        }
+    }
+    if (bad) s_sh_bad++; else s_sh_ok++;
+    if (s_sh_learn >= 0) { nc_learn_result(s_sh_learn, !bad && s_sh_eoff == 0); s_sh_learn = -1; }
+    static unsigned long long t0; const unsigned long long now = jr_ms_now();
+    if (!t0) t0 = now;
+    if (now - t0 >= 5000) { t0 = now;
+        fprintf(stderr, "[shadow] 5 s: %lu jobs, %lu identical, %lu differ, %lu without PUT, %lu skipped, %lu PUTs, atomics %lu, overflow %lu\n",
+                (unsigned long)s_sh_jobs, (unsigned long)s_sh_ok, (unsigned long)s_sh_bad, (unsigned long)s_sh_noput,
+                (unsigned long)s_sh_skip, (unsigned long)s_sh_puts, (unsigned long)s_sh_atom, (unsigned long)s_sh_over);
+        s_sh_jobs = s_sh_ok = s_sh_bad = s_sh_noput = s_sh_skip = s_sh_puts = s_sh_atom = s_sh_over = 0; }
+    pthread_mutex_unlock(&s_sh_mu);
+}
+
+
+/* ========================================================================= */
+/* (Dead Souls 2026-12-01) the NATIVE JOB-CHAIN RUNNER (DS_NATIVE_CHAIN=1 at launch).                        */
+/* The title's SPURS job chain runs a fixed program each lap: GUARD(g), SYNC/FLUSH/NOP..., JOB x N, JTS. The  */
+/* PPU starts a lap by cellSpursJobGuardNotify(g). With the runner on, the lifted libsre JobGuardNotify asks   */
+/* ds_chain_guard_notify(g) first: for the chain it has taken over it returns 1 (the original body is skipped, */
+/* so the emulated chain stays parked at its GUARD) and runs the lap here instead: SYNC = wait for the jobs   */
+/* started so far, FLUSH = the workers reload their binaries, JOB = queue the descriptor, JTS = end of lap.    */
+/* Workers (DS_NATIVE_CHAIN_THREADS, default 4) each own an spu_context with the identity (SPU group / id) of  */
+/* a real SPURS SPU, build each job's local store from its descriptor alone (the rules the shadow verified:   */
+/* binary at 0x4C00 kept resident until a FLUSH, context at 0x4940, descriptor at 0x3F700, inputs packed at    */
+/* the io buffer, the cache entry, stack at 0x30000, r1/r3/r4/r5/r6/r7) and run it in their own halt-safe     */
+/* loop. The jobs do their real PUTs, atomics and events.                                                     */
+/* ========================================================================= */
+extern int spu_coh_ctx_count(void);
+extern spu_context* spu_coh_ctx_at(int i);
+#define NC_RET 0x00100u
+#define NC_MAXW 12
+#define NC_QN 1024
+static int s_nc_on = -1;
+static void nc_learn_set(int v) { static int ok = -1; if (ok < 0) ok = !getenv("DS_NC_NOLEARN"); if (ok) g_spu_jobrec_learn = v; }   /* s_nc_state: 0 none yet, 1 running, 2 handing back, -1 emulated */
+static uint32_t s_nc_guard, s_nc_prog_hi[96], s_nc_prog_lo[96]; static int s_nc_nprog;
+static uint32_t s_nc_gid, s_nc_sid; static int s_nc_img;
+static pthread_mutex_t s_nc_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t s_nc_lap_cv = PTHREAD_COND_INITIALIZER, s_nc_q_cv = PTHREAD_COND_INITIALIZER, s_nc_idle_cv = PTHREAD_COND_INITIALIZER;
+static unsigned long s_nc_laps_req, s_nc_laps_done;
+static uint32_t s_nc_q[NC_QN]; static unsigned s_nc_qh, s_nc_qt, s_nc_inflight, s_nc_flush_gen;
+int spu_njob_exec(spu_context* c, uint32_t bea);
+int spu_njob_has(uint32_t bea);   /* spu_njobs.c */
+static _Atomic unsigned long s_nc_native;
+static _Atomic unsigned long s_nc_cpu_ns, s_nc_jobs, s_nc_bad, s_nc_bin_loads, s_nc_job_ns, s_nc_wait_ns;
+typedef struct { spu_context* c; uint32_t bin_ea; unsigned gen; } nc_worker;
+static nc_worker s_nc_w[NC_MAXW];
+static inline uint32_t nc_be(uint32_t ea) { uint32_t v; memcpy(&v, vm_base + ea, 4); return __builtin_bswap32(v); }
+static void nc_entry(spu_context* c) { c->host_depth = 0; jr_call_job(c, NC_RET); }
+static void nc_run_job(nc_worker* w, uint32_t dea)
+{
+    spu_context* c = w->c;
+    const uint32_t bea = nc_be(dea + 4), bsz = (nc_be(dea + 8) >> 16) * 16u;
+    if (!bsz || 0x4C00u + bsz > 0x3F400u) { s_nc_bad++; return; }
+    const int native = spu_njob_has(bea);
+    t_jr_memcpy = native;
+    if (w->bin_ea != bea || w->gen != s_nc_flush_gen) {   /* load the binary (pristine) as SPURS does: after a FLUSH */
+        jr_sh_get(c, 0x4C00u, bea, bsz);
+        if (!native)   /* a native job never runs this code: no code slot to register */
+            for (uint32_t o = 0; o < bsz; o += 0x4000u)
+                spu_overlay_note_get(c, bea + o, c->ls + 0x4C00u + o, bsz - o > 0x4000u ? 0x4000u : bsz - o);
+        w->bin_ea = bea; w->gen = s_nc_flush_gen; s_nc_bin_loads++;
+    }
+    { uint32_t b2, s2; if (!nc_env(c, dea, &b2, &s2)) { s_nc_bad++; return; } }
+    for (int k = 0; k < 4; k++) c->gpr[0]._u32[k] = NC_RET;
+    c->code_base = 0x4C00u; c->pc = 0x4C00u; c->irq_saved = 0; c->int_enable = 0; c->event_mask = 0; c->event_status = 0;
+    c->status = SPU_STATUS_RUNNING;
+    struct timespec c0, c1; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c0);
+    const uint64_t q0 = jr_qpc();
+    {   /* a native job (spu_njobs.c, DS_NATIVE_JOBS=1) in place of the emulated SPU code */
+        const int nr = spu_njob_exec(c, bea);
+        if (nr == -1) spu_run_with_halt(nc_entry, c);
+        else { if (nr) { static _Atomic int n_; if (n_++ < 8) fprintf(stderr, "[nchain] native job %08X ended with 0x%X\n", dea, nr); }
+               else c->pc = NC_RET; s_nc_native++; }
+    }
+    { const uint64_t ns = jr_ns(jr_qpc() - q0); s_nc_job_ns += ns; s_nc_jobs++; if (s_cs_on > 0) cs_note(bea, ns, 1); }
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);
+    s_nc_cpu_ns += (unsigned long)((c1.tv_sec - c0.tv_sec) * 1000000000L + (c1.tv_nsec - c0.tv_nsec));
+    if ((c->pc & SPU_LS_MASK) != NC_RET) {
+        s_nc_bad++;
+        static _Atomic int n; if (n++ < 8) fprintf(stderr, "[nchain] job %08X (binary %08X) ended at pc %05X status %X\n", dea, bea, (unsigned)(c->pc & SPU_LS_MASK), c->status);
+    }
+}
+static void* nc_worker_main(void* arg)
+{
+    nc_worker* w = (nc_worker*)arg;
+    for (;;) {
+        pthread_mutex_lock(&s_nc_mu);
+        while (s_nc_qh == s_nc_qt) pthread_cond_wait(&s_nc_q_cv, &s_nc_mu);
+        const uint32_t dea = s_nc_q[s_nc_qh++ % NC_QN];
+        pthread_mutex_unlock(&s_nc_mu);
+        nc_run_job(w, dea);
+        pthread_mutex_lock(&s_nc_mu);
+        if (--s_nc_inflight == 0) pthread_cond_broadcast(&s_nc_idle_cv);
+        pthread_mutex_unlock(&s_nc_mu);
+    }
+    return NULL;
+}
+static uint32_t s_nc_start, s_nc_chain;
+static unsigned long s_nc_greq, s_nc_gpass;   /* guard releases the PPU asked for / the interpreter passed */
+static inline uint64_t nc_cmd(uint32_t ea) { uint64_t v; __atomic_load(( uint64_t*)(vm_base + ea), &v, __ATOMIC_ACQUIRE); return __builtin_bswap64(v); }
+/* the chain interpreter: the SPU job-chain policy's walk of the command list, here. The PPU writes the list as
+ * the chain goes: a JTS (or a NEXT to itself) is where the chain waits for the PPU's next command */
+/* ---- what the runner runs natively: only the job shapes the shadow executor verified (DS_SHADOW=1, 0 differing
+ * out of ~40k jobs in the menu). A shape = binary EA, input-list size, the in/out, out, stack/scratch words and
+ * the cache-list size. DS_NATIVE_CHAIN_LEARN=1 prints each new shape; DS_NATIVE_CHAIN_SHAPES adds more as
+ * "bin:dmalist:inout:out:stk:cache,..." (hex). Anything else (a new shape, an opcode the runner does not run)
+ * hands the chain back to the emulated SPURS at that command, for the rest of the session. */
+typedef struct { uint32_t bin, dl, io, out, stk, cache; } nc_shape;
+static nc_shape s_nc_ok[64]; static int s_nc_nok = -1;
+static nc_shape s_nc_seen[64]; static int s_nc_nseen;
+static nc_shape nc_shape_of(uint32_t dea)
+{
+    nc_shape s = { nc_be(dea + 4), nc_be(dea + 8) & 0xFFFFu, nc_be(dea + 0x10), nc_be(dea + 0x18), nc_be(dea + 0x1C), nc_be(dea + 0x24) };
+    return s;
+}
+static int nc_shape_eq(const nc_shape* a, const nc_shape* b) { return !memcmp(a, b, sizeof *a); }
+static int nc_job_ok(uint32_t dea);
+/* shapes the shadow is learning: 300 identical runs and none differing verify one (DS_NATIVE_CHAIN_VERIFY_N);
+ * verified shapes go to DS_NATIVE_CHAIN_SHAPES_FILE (one per line) and are trusted from the next launch on */
+typedef struct { nc_shape s; unsigned ok, bad; int done; } nc_learn_t;
+static nc_learn_t s_nc_learn[64]; static int s_nc_nlearn;
+static pthread_mutex_t s_nc_lmu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic unsigned long long s_nc_last_unverified_ms;   /* when a job of a shape not verified last ran */
+static _Atomic int s_nc_verified_new;
+int spu_njob_promoted_take(void);
+int spu_njob_registered(uint32_t bea);   /* spu_njobs.c */
+static int nc_learn_want(uint32_t dea)
+{
+    if (nc_job_ok(dea)) return -1;
+    s_nc_last_unverified_ms = jr_ms_now();
+    if (spu_njob_registered(env_be(dea + 4))) return -1;   /* a native on probation: the native check decides */
+    const nc_shape s = nc_shape_of(dea);
+    pthread_mutex_lock(&s_nc_lmu);
+    int k = 0; for (; k < s_nc_nlearn; k++) if (nc_shape_eq(&s_nc_learn[k].s, &s)) break;
+    if (k == s_nc_nlearn) {
+        if (s_nc_nlearn == 64) { pthread_mutex_unlock(&s_nc_lmu); return -1; }
+        s_nc_learn[k].s = s; s_nc_learn[k].ok = s_nc_learn[k].bad = 0; s_nc_learn[k].done = 0; s_nc_nlearn++;
+        fprintf(stderr, "[nchain] new job shape %08X:%X:%X:%X:%X:%X (job %08X): the shadow checks it\n", s.bin, s.dl, s.io, s.out, s.stk, s.cache, dea);
+    }
+    const int want = !s_nc_learn[k].done;
+    pthread_mutex_unlock(&s_nc_lmu);
+    return want ? k : -1;
+}
+static int nc_learn_first(int k) { pthread_mutex_lock(&s_nc_lmu); const int f = !s_nc_learn[k].ok && !s_nc_learn[k].bad; pthread_mutex_unlock(&s_nc_lmu); return f; }
+static void nc_learn_result(int k, int ok)
+{
+    static unsigned vn = 0;
+    if (!vn) { const char* e = getenv("DS_NATIVE_CHAIN_VERIFY_N"); vn = e && atoi(e) > 0 ? (unsigned)atoi(e) : 300u; }
+    pthread_mutex_lock(&s_nc_lmu);
+    nc_learn_t* L = &s_nc_learn[k];
+    if (L->done) { pthread_mutex_unlock(&s_nc_lmu); return; }
+    if (ok) L->ok++; else L->bad++;
+    const nc_shape s = L->s;
+    if (L->bad) {
+        L->done = -1;
+        fprintf(stderr, "[nchain] shape %08X:%X:%X:%X:%X:%X FAILED the shadow check (%u identical, then one differing): stays emulated\n",
+                s.bin, s.dl, s.io, s.out, s.stk, s.cache, L->ok);
+    } else if (L->ok >= vn) {
+        L->done = 1;
+        if (s_nc_nok >= 0 && s_nc_nok < 64) { s_nc_ok[s_nc_nok] = s; __atomic_store_n(&s_nc_nok, s_nc_nok + 1, __ATOMIC_RELEASE); }
+        const char* f = getenv("DS_NATIVE_CHAIN_SHAPES_FILE");
+        if (f) { FILE* fp = fopen(f, "a"); if (fp) { fprintf(fp, "%08X:%X:%X:%X:%X:%X\n", s.bin, s.dl, s.io, s.out, s.stk, s.cache); fclose(fp); } }
+        s_nc_verified_new = 1;
+        fprintf(stderr, "[nchain] shape %08X:%X:%X:%X:%X:%X VERIFIED by the shadow (%u identical)%s\n",
+                s.bin, s.dl, s.io, s.out, s.stk, s.cache, L->ok, f ? ", saved" : "");
+    }
+    pthread_mutex_unlock(&s_nc_lmu);
+}
+static int nc_job_ok(uint32_t dea)
+{
+    if (spu_njob_has(env_be(dea + 4))) return 1;
+    if (s_nc_nok < 0) {
+        s_nc_nok = 0;
+        const char* d = getenv("DS_NATIVE_CHAIN_SHAPES");
+        char buf[2048];
+        /* the menu's two shapes (shadow-verified 2026-12-01): dsja's 2-input + cache jobs, dsjb's batch-done job.
+         * DS_NATIVE_CHAIN_NODEFAULT=1 leaves them out (a test of the hand-back on a shape not verified) */
+        const char* nd = getenv("DS_NATIVE_CHAIN_NODEFAULT");
+        snprintf(buf, sizeof buf, "%s%s", (nd && *nd == '1') ? "" : "01254500:10:1:0:0:8,01275A00:0:0:0:0:0,", d ? d : "");
+        { const char* f = getenv("DS_NATIVE_CHAIN_SHAPES_FILE"); FILE* fp = f ? fopen(f, "r") : NULL;
+          if (fp) { char line[128]; size_t used = strlen(buf);
+                    while (fgets(line, sizeof line, fp)) { line[strcspn(line, "\r\n")] = 0;
+                        if (*line && used + strlen(line) + 2 < sizeof buf) { if (used && buf[used - 1] != ',') buf[used++] = ','; strcpy(buf + used, line); used += strlen(line); } }
+                    fclose(fp); } }
+        for (char* q = buf; *q && s_nc_nok < 64; ) {
+            nc_shape s; unsigned a[6];
+            if (sscanf(q, "%x:%x:%x:%x:%x:%x", &a[0], &a[1], &a[2], &a[3], &a[4], &a[5]) != 6) break;
+            s.bin = a[0]; s.dl = a[1]; s.io = a[2]; s.out = a[3]; s.stk = a[4]; s.cache = a[5];
+            s_nc_ok[s_nc_nok++] = s;
+            char* c = strchr(q, ','); if (!c) break; q = c + 1;
+        }
+    }
+    const nc_shape s = nc_shape_of(dea);
+    static int learn = -1; if (learn < 0) { const char* l = getenv("DS_NATIVE_CHAIN_LEARN"); learn = l && *l == '1'; }
+    if (learn) {
+        int k = 0; for (; k < s_nc_nseen; k++) if (nc_shape_eq(&s_nc_seen[k], &s)) break;
+        if (k == s_nc_nseen && s_nc_nseen < 64) { s_nc_seen[s_nc_nseen++] = s;
+            fprintf(stderr, "[nchain] shape %08X:%X:%X:%X:%X:%X (job %08X)\n", s.bin, s.dl, s.io, s.out, s.stk, s.cache, dea); }
+        return 1;
+    }
+    for (int k = 0; k < s_nc_nok; k++) if (nc_shape_eq(&s_nc_ok[k], &s)) return 1;
+    return 0;
+}
+static uint32_t s_nc_toc;
+extern uint64_t ppu_guest_call_ct(uint32_t code, uint32_t toc, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+                                  uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7);
+/* hand the chain back to the emulated SPURS at command pc: the jobs started so far finish, the chain object's pc
+ * becomes pc, and the title's own JobGuardNotify (run here, on this thread) wakes the parked chain: it resumes at
+ * pc. The guard count is then put back so the next GUARD waits for the PPU again, unless the PPU already
+ * notified laps the runner had not started yet. */
+static pthread_cond_t s_nc_hb_cv = PTHREAD_COND_INITIALIZER;
+static pthread_t s_nc_hb_thread;
+static int s_nc_noretake;
+/* DS_NATIVE_CHAIN_AB=<s>: an A/B in the same spot -- the runner hands the chain back every <s> seconds of native
+ * running and takes it again after <s> seconds emulated; the first takeover also starts the frame trace
+ * (PS3_FTRACE_TRIGGER, run.sh: work/ftrace_armed), so one trace holds both halves. Log lines mark each switch. */
+static int nc_ab_s(void) { static int v = -1; if (v < 0) { const char* e = getenv("DS_NATIVE_CHAIN_AB"); v = e ? atoi(e) : 0; if (v < 0) v = 0; } return v; }
+static unsigned long long s_nc_ab_since;
+static int s_nc_ab_live;   /* the A/B starts with the first takeover after a native job passed its check (gameplay, not the menu) */
+static void nc_hand_back(uint32_t pc, const char* why, uint64_t cmd)
+{
+    if (!strstr(why, "shape") && !strstr(why, "A/B")) s_nc_noretake = 1;   /* an opcode the runner does not run: stays emulated */
+    pthread_mutex_lock(&s_nc_mu);
+    while (s_nc_inflight) pthread_cond_wait(&s_nc_idle_cv, &s_nc_mu);
+    s_nc_hb_thread = pthread_self();
+    s_nc_state = 2;                                   /* handing back: the PPU's notifies wait (ds_chain_guard_notify) */
+    const unsigned long pending = s_nc_greq - s_nc_gpass;
+    pthread_mutex_unlock(&s_nc_mu);
+    const uint32_t g = s_nc_guard, one = __builtin_bswap32(1u);
+    const int at_guard = pc == s_nc_start;
+    uint32_t rc = 0;
+    if (at_guard && !pending) {
+        /* parked at its GUARD, no lap owed: nothing to do, the PPU's next notify (the title's own) releases it */
+    } else {
+        /* the chain must run from pc now: its pc, then the title's JobGuardNotify wakes it (count 1 -> 0) */
+        __atomic_store_n((uint32_t*)(vm_base + s_nc_chain + 4), __builtin_bswap32(pc), __ATOMIC_SEQ_CST);
+        __atomic_store_n((uint32_t*)(vm_base + g), one, __ATOMIC_SEQ_CST);
+        rc = (uint32_t)ppu_guest_call_ct(0x301180B0u, s_nc_toc, g, 0, 0, 0, 0, 0, 0, 0);
+        /* mid-lap: the next GUARD waits for the PPU again (unless a lap is already owed: at a guard with one owed,
+         * that notify was this wake) */
+        const unsigned long owed = at_guard ? pending - 1 : pending;
+        if (!owed) __atomic_store_n((uint32_t*)(vm_base + g), one, __ATOMIC_SEQ_CST);
+        else __atomic_store_n((uint32_t*)(vm_base + g), 0, __ATOMIC_SEQ_CST);
+    }
+    pthread_mutex_lock(&s_nc_mu);
+    s_nc_state = -1;                                  /* every later notify takes the title's own path */
+    nc_learn_set(1);
+    pthread_cond_broadcast(&s_nc_hb_cv);
+    pthread_mutex_unlock(&s_nc_mu);
+    fprintf(stderr, "[nchain] HANDED BACK to the emulated chain at %08X (%s: %08X_%08X)%s; notify rc %08X, %lu lap(s) owed%s\n",
+            pc, why, (uint32_t)(cmd >> 32), (uint32_t)cmd, at_guard ? " at its guard" : " mid-lap", rc, pending,
+            pending > (unsigned long)(at_guard ? 2 : 1) ? " -- more than the guard holds, the chain may run behind" : "");
+}
+
+/* (2026-12-02) is a sub-chain (from pc to its RET) all commands and job shapes the runner runs? */
+static int nc_sub_ok(uint32_t pc, int depth)
+{
+    if (depth > 8) return 0;
+    for (int steps = 0; steps < 4096; steps++) {
+        const uint64_t c = nc_cmd(pc); const uint32_t hi = (uint32_t)(c >> 32), lo = (uint32_t)c;
+        if (hi == 0 && lo == 0x77u) return 1;                                        /* RET */
+        if (hi == 0 && (lo == 0u || lo == 2u || lo == 0x12u || lo == 5u)) { pc += 8; continue; }
+        if (hi == 0 && (lo & 7u) == 3u && lo >= 0x10000u) { if ((lo & ~7u) == pc) return 0; pc = lo & ~7u; continue; }
+        if (hi == 0 && (lo & 7u) == 4u && lo >= 0x10000u) { if (!nc_sub_ok(lo & ~7u, depth + 1)) return 0; pc += 8; continue; }
+        if (hi == 0 && lo >= 0x10000u && !(lo & 0xFu)) { if (!nc_job_ok(lo)) return 0; pc += 8; continue; }
+        if (hi == 0 && (lo & 7u) == 6u && lo >= 0x10000u) {
+            const uint32_t jl = lo & ~7u, nj = nc_be(jl), sz = nc_be(jl + 4), ea = nc_be(jl + 12);
+            if (!nj || nj > NC_QN / 2 || sz < 0x40 || (sz & 0xF) || ea < 0x10000u || (ea & 0xF)) return 0;
+            for (uint32_t i = 0; i < nj; i++) if (!nc_job_ok(ea + i * sz)) return 0;
+            pc += 8; continue;
+        }
+        return 0;                                                                    /* a guard, a wait, anything else */
+    }
+    return 0;
+}
+
+static void* nc_interp_main(void* arg)
+{
+    (void)arg;
+    /* the emulated chain first parks at its GUARD (we no longer release it) */
+    while (nc_be(s_nc_chain + 4) != s_nc_start) usleep(100);
+    fprintf(stderr, "[nchain] emulated chain parked at its guard %08X: native from here\n", s_nc_start);
+    if (nc_ab_s() && s_nc_ab_live) {
+        static int traced;
+        if (!traced++) { const char* tg = getenv("PS3_FTRACE_TRIGGER"); if (tg && *tg) { FILE* f = fopen(tg, "w"); if (f) fclose(f); } }
+        fprintf(stderr, "[nchain] A/B: NATIVE from here (%.1f s into the session)\n", jr_ms_now() / 1000.0);
+        s_nc_ab_since = jr_ms_now();
+    }
+    uint32_t pc = s_nc_start;
+    /* (2026-12-02) CALL (ea | 4) and RET (0x77), the SPURS job-chain opcodes (CELL_SPURS_JOB_OPCODE_CALL /
+     * _RET): a sub-chain and back. Not run before, a CALL handed the chain back to the emulated kernel for
+     * good -- and that kernel lost a wake-up 10 minutes later (heavy map freeze at 755 s, 2026-12-02). */
+    uint32_t call_stack[16]; unsigned call_sp = 0;
+    const char* hb = getenv("DS_NATIVE_CHAIN_HANDBACK_S");     /* test: hand back after this many seconds */
+    static int hb_done; const unsigned long long hb_at = (hb && !hb_done++) ? jr_ms_now() + (unsigned long long)(atof(hb) * 1000) : 0;
+    for (;;) {
+        const uint64_t c = nc_cmd(pc); const uint32_t hi = (uint32_t)(c >> 32), lo = (uint32_t)c;
+        if (hi == 0 && (lo & 0xFu) == 0xFu && lo >= 0x10000u) {                   /* GUARD */
+            if ((lo & ~0xFu) != s_nc_guard) { nc_hand_back(pc, "another guard", c); return NULL; }
+            if (hb_at && jr_ms_now() >= hb_at) { nc_hand_back(pc, "test hand-back", c); return NULL; }
+            if (nc_ab_s() && s_nc_ab_since && jr_ms_now() - s_nc_ab_since >= (unsigned long long)nc_ab_s() * 1000ull) {
+                fprintf(stderr, "[nchain] A/B: EMULATED from here (%.1f s into the session)\n", jr_ms_now() / 1000.0);
+                s_nc_ab_since = jr_ms_now();
+                nc_hand_back(pc, "A/B switch", c); return NULL;
+            }
+            pthread_mutex_lock(&s_nc_mu);
+            while (s_nc_gpass == s_nc_greq) pthread_cond_wait(&s_nc_lap_cv, &s_nc_mu);
+            s_nc_gpass++;
+            pthread_mutex_unlock(&s_nc_mu);
+            pc += 8; continue;
+        }
+        if ((hi == 8 && lo == 0x12) || (hi == 0 && (lo & 7u) == 3u && (lo & ~7u) == pc)) {   /* JTS / NEXT self: wait */
+            while (nc_cmd(pc) == c) usleep(20);
+            continue;
+        }
+        if (hi == 0 && (lo & 7u) == 3u && lo >= 0x10000u) { pc = lo & ~7u; continue; }           /* NEXT */
+        if (hi == 0 && (lo == 2u || lo == 0x12u)) {                                               /* SYNC / LWSYNC */
+            const uint64_t w0 = jr_qpc();
+            pthread_mutex_lock(&s_nc_mu);
+            while (s_nc_inflight) pthread_cond_wait(&s_nc_idle_cv, &s_nc_mu);
+            pthread_mutex_unlock(&s_nc_mu);
+            s_nc_wait_ns += jr_ns(jr_qpc() - w0);
+            pc += 8; continue;
+        }
+        if (hi == 0 && (lo & 7u) == 4u && lo >= 0x10000u) {                                        /* CALL */
+            if (call_sp >= 16u) { nc_hand_back(pc, "call depth", c); return NULL; }
+            /* the whole sub-chain must be runnable before it starts: a hand-back INSIDE it would leave the
+             * emulated kernel in a sub-chain it never called (its RET then has nowhere to go -- the freeze of
+             * 2026-12-02 at 199 s). Not runnable: hand back AT the CALL, so the kernel makes the whole call. */
+            if (!nc_sub_ok(lo & ~7u, 0)) { nc_hand_back(pc, "sub-chain with a job shape not verified", c); return NULL; }
+            call_stack[call_sp++] = pc + 8u; pc = lo & ~7u;
+            static int said; if (!said++) fprintf(stderr, "[nchain] CALL of a sub-chain at %08X: run natively\n", pc);
+            continue;
+        }
+        if (hi == 0 && lo == 0x77u) {                                                              /* RET */
+            if (!call_sp) { nc_hand_back(pc, "RET with no CALL", c); return NULL; }
+            pc = call_stack[--call_sp]; continue;
+        }
+        if (hi == 0 && lo == 5u) { s_nc_flush_gen++; pc += 8; continue; }                          /* FLUSH */
+        if (hi == 0 && lo == 0u) { pc += 8; continue; }                                            /* NOP */
+        if (hi == 0 && lo >= 0x10000u && !(lo & 0xFu)) {                                           /* JOB */
+            if (!nc_job_ok(lo)) { nc_hand_back(pc, "job shape not verified", c); return NULL; }
+            pthread_mutex_lock(&s_nc_mu);
+            s_nc_q[s_nc_qt++ % NC_QN] = lo; s_nc_inflight++; pthread_cond_signal(&s_nc_q_cv);
+            pthread_mutex_unlock(&s_nc_mu);
+            pc += 8; continue;
+        }
+        if (hi == 0 && (lo & 7u) == 6u && lo >= 0x10000u) {                                       /* JOBLIST */
+            /* CellSpursJobList: u32 numJobs, u32 sizeOfJob, u64 eaJobList */
+            const uint32_t jl = lo & ~7u, nj = nc_be(jl), sz = nc_be(jl + 4), ea = nc_be(jl + 12);
+            int ok = nj && nj <= NC_QN / 2 && sz >= 0x40 && !(sz & 0xF) && ea >= 0x10000u && !(ea & 0xF);
+            for (uint32_t i = 0; ok && i < nj; i++) ok = nc_job_ok(ea + i * sz);
+            if (!ok) { nc_hand_back(pc, "job list with a shape not verified", c); return NULL; }
+            pthread_mutex_lock(&s_nc_mu);
+            for (uint32_t i = 0; i < nj; i++) { s_nc_q[s_nc_qt++ % NC_QN] = ea + i * sz; s_nc_inflight++; }
+            pthread_cond_broadcast(&s_nc_q_cv);
+            pthread_mutex_unlock(&s_nc_mu);
+            pc += 8; continue;
+        }
+        nc_hand_back(pc, "command the runner does not run", c);
+        return NULL;
+    }
+    return NULL;
+}
+static void* nc_stat_main(void* arg)
+{
+    (void)arg;
+    for (;;) {
+        sleep(5);
+        fprintf(stderr, "[nchain] 5 s: %lu guard passes, %lu jobs (%lu native; %.1f us avg, %.1f us CPU), %lu bad, %lu binary loads, SYNC waits %.1f ms, in flight %u\n",
+                s_nc_gpass, (unsigned long)s_nc_jobs, (unsigned long)s_nc_native, s_nc_jobs ? s_nc_job_ns / 1e3 / s_nc_jobs : 0.0, s_nc_jobs ? s_nc_cpu_ns / 1e3 / s_nc_jobs : 0.0,
+                (unsigned long)s_nc_bad, (unsigned long)s_nc_bin_loads, s_nc_wait_ns / 1e6, s_nc_inflight);
+        s_nc_jobs = s_nc_bad = s_nc_bin_loads = s_nc_job_ns = s_nc_wait_ns = s_nc_cpu_ns = s_nc_native = 0;
+    }
+    return NULL;
+}
+static int nc_start(uint32_t guard)
+{
+    const uint32_t chain = nc_be(guard + 0xC);
+    /* the chain's program starts at a GUARD(g): where the chain is, or before it */
+    uint32_t start = 0; const uint32_t cur = nc_be(chain + 4);
+    for (uint32_t k = 0; k < 128 && cur >= 8u * k; k++)
+        if (nc_cmd(cur - 8u * k) == (uint64_t)(guard | 0xFu)) { start = cur - 8u * k; break; }
+    if (!start) { static int d_; if (d_++ < 4) fprintf(stderr, "[nchain] chain %08X pc %08X: no GUARD(%08X) behind it -- not taken over\n", chain, cur, guard); return 0; }
+    for (int i = 0; i < spu_coh_ctx_count(); i++) {
+        spu_context* r = spu_coh_ctx_at(i);
+        if (r && r->spu_group_id) { s_nc_gid = r->spu_group_id; s_nc_sid = r->spu_id; s_nc_img = r->image_id; break; }
+    }
+    if (!s_nc_gid) { fprintf(stderr, "[nchain] no SPURS SPU context registered yet -- not taken over\n"); return 0; }
+    s_nc_guard = guard; s_nc_chain = chain; s_nc_start = start;
+    const char* e = getenv("DS_NATIVE_CHAIN_THREADS");
+    int nw = e ? atoi(e) : 4; if (nw < 1) nw = 1; if (nw > NC_MAXW) nw = NC_MAXW;
+    for (int i = 0; i < nw; i++) {
+        spu_context* c = (spu_context*)_aligned_malloc(sizeof(spu_context), 64);
+        spu_context_init(c, 0x2100u + (uint32_t)i);   /* its own SPU id (per-SPU engine state must not be shared); the SPURS group for events */
+        c->spu_group_id = s_nc_gid; c->image_id = s_nc_img;
+        s_nc_w[i].c = c; s_nc_w[i].bin_ea = 0; s_nc_w[i].gen = 0;
+        pthread_t th; if (pthread_create(&th, NULL, nc_worker_main, &s_nc_w[i]) == 0) pthread_detach(th);
+    }
+    pthread_t th;
+    if (pthread_create(&th, NULL, nc_interp_main, NULL) == 0) pthread_detach(th);
+    if (pthread_create(&th, NULL, nc_stat_main, NULL) == 0) pthread_detach(th);
+    nc_learn_set(0);
+    fprintf(stderr, "[nchain] taking over job chain %08X (guard %08X, program at %08X); %d workers, SPU group %X id %X\n",
+            chain, guard, start, nw, s_nc_gid, s_nc_sid);
+    return 1;
+}
+int ds_chain_guard_notify(uint32_t guard, uint32_t toc)
+{
+    if (toc) s_nc_toc = toc;
+    if (__builtin_expect(s_nc_on < 0, 0)) { const char* e = getenv("DS_NATIVE_CHAIN"); s_nc_on = e && *e == '1'; }
+    if (!s_nc_on) return 0;
+    if (s_nc_state < 0) {
+        /* emulated after a hand-back over a shape: take the chain over again once the shadow verified what showed
+         * up and no unverified job ran for 3 s (this notify's lap is then the runner's, like the first takeover) */
+        if (spu_njob_promoted_take()) { s_nc_verified_new = 1; s_nc_ab_live = 1; }   /* a native job passed its check */
+        if (nc_ab_s() && s_nc_ab_since && jr_ms_now() - s_nc_ab_since >= (unsigned long long)nc_ab_s() * 1000ull) {
+            s_nc_verified_new = 1; s_nc_last_unverified_ms = 0;   /* the A/B's emulated half is over */
+        }
+        if (s_nc_noretake || !s_nc_verified_new || guard != s_nc_guard || jr_ms_now() - s_nc_last_unverified_ms < 3000) return 0;
+        pthread_mutex_lock(&s_nc_mu);
+        if (s_nc_state < 0 && s_nc_verified_new) {
+            s_nc_verified_new = 0; s_nc_greq = s_nc_gpass = 0; s_nc_state = 1;
+            pthread_t th; if (pthread_create(&th, NULL, nc_interp_main, NULL) == 0) pthread_detach(th);
+            nc_learn_set(0);
+            fprintf(stderr, "[nchain] shapes verified: taking the chain over again\n");
+        }
+        if (s_nc_state != 1) { pthread_mutex_unlock(&s_nc_mu); return 0; }
+        s_nc_greq++;
+        pthread_cond_broadcast(&s_nc_lap_cv);
+        pthread_mutex_unlock(&s_nc_mu);
+        return 1;
+    }
+    if (s_nc_state == 2 && pthread_equal(pthread_self(), s_nc_hb_thread)) return 0;   /* the hand-back's own notify */
+    if (s_nc_state == 0) {
+        pthread_mutex_lock(&s_nc_mu);
+        if (s_nc_state == 0 && nc_start(guard)) s_nc_state = 1;
+        pthread_mutex_unlock(&s_nc_mu);
+        if (s_nc_state != 1) return 0;
+    }
+    if (guard != s_nc_guard) return 0;
+    pthread_mutex_lock(&s_nc_mu);
+    while (s_nc_state == 2) pthread_cond_wait(&s_nc_hb_cv, &s_nc_mu);     /* a hand-back under way */
+    if (s_nc_state != 1) { pthread_mutex_unlock(&s_nc_mu); return 0; }   /* handed back */
+    s_nc_greq++;
+    pthread_cond_broadcast(&s_nc_lap_cv);
+    pthread_mutex_unlock(&s_nc_mu);
+    return 1;    /* the guard stays armed: the emulated chain parks at it, the interpreter passes it */
+}
+/* (Dead Souls) DS_NATIVE_CHAIN=1, chain emulated: a job entry (r3 = the context at 0x4940, r4 = a descriptor copy
+ * at 0x3F400..0x3F700) of a shape not verified yet runs in the shadow first, then for real, then they are compared.
+ * Without PS3_JOBSTAT: its per-branch job-head search stalls the game. -1 = not a job entry this handles. */
+static _Thread_local int t_nl_active;
+int spu_njob_shadow_on(void);
+int spu_njob_live_run(spu_context* real, uint32_t entry_pc);
+int spu_njob_shadow_run(spu_context* real);
+void spu_njob_shadow_compare(void);   /* spu_njobs.c */
+/* (Dead Souls 2026-12-01) the job census (DS_JOB_CENSUS=1, or with DS_NATIVE_CHAIN=1): per job binary, how many
+ * jobs ran and their time, emulated (here) or native (the runner's workers); every 5 s. No g_spu_jobrec_mode. */
+static const uint32_t s_cs_bin[6] = { 0x01254500u, 0x01275A00u, 0x01241400u, 0x01252680u, 0x0125DA80u, 0x01265180u };
+static const char* const s_cs_nm[7] = { "dsja", "dsjb", "dsjc", "dsjd", "dsje", "dsjf", "other" };
+static _Atomic unsigned long s_cs_n[7], s_cs_ns[7], s_cs_nat_n[7], s_cs_nat_ns[7];
+static void cs_note(uint32_t bea, uint64_t ns, int native)
+{
+    int k = 0; while (k < 6 && s_cs_bin[k] != bea) k++;
+    if (native) { s_cs_nat_n[k]++; s_cs_nat_ns[k] += ns; } else { s_cs_n[k]++; s_cs_ns[k] += ns; }
+    static unsigned long long t0; const unsigned long long now = jr_ms_now(); unsigned long long z = 0;
+    if (!t0) __atomic_compare_exchange_n(&t0, &z, now, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    unsigned long long was = t0;
+    if (now - was >= 5000 && __atomic_compare_exchange_n(&t0, &was, now, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        char b[900]; int o = snprintf(b, sizeof b, "[census] %.1f s:", (now - was) / 1000.0);
+        for (int i = 0; i < 7; i++) {
+            const unsigned long n = s_cs_n[i], nn = s_cs_nat_n[i];
+            if (!n && !nn) continue;
+            o += snprintf(b + o, sizeof b - o, " %s %lu jobs %.1f ms/s (%.1f us)", s_cs_nm[i], n + nn,
+                          (s_cs_ns[i] + s_cs_nat_ns[i]) / 1e6 / ((now - was) / 1000.0), (s_cs_ns[i] + s_cs_nat_ns[i]) / 1e3 / (n + nn));
+            if (nn) o += snprintf(b + o, sizeof b - o, "[%lu native]", nn);
+            o += snprintf(b + o, sizeof b - o, ";");
+            s_cs_n[i] = s_cs_ns[i] = s_cs_nat_n[i] = s_cs_nat_ns[i] = 0;
+        }
+        fprintf(stderr, "%s\n", b);
+    }
+}
+static int nc_learn_hook(spu_context* ctx)
+{
+    if (ctx->gpr[3]._u32[0] != 0x4940u) return -1;
+    const uint32_t r4 = ctx->gpr[4]._u32[0];
+    if (r4 < 0x3F400u || r4 > 0x3F700u || (r4 & 0xFFu)) return -1;
+    const uint32_t pc = ctx->pc & SPU_LS_MASK;
+    if (pc < 0x4C00u || t_nl_active || ctx->irq_saved || ctx->tramp_fn) return -1;
+    if (!s_cs_on && (s_nc_state == 1 || s_nc_state == 2)) return -1;
+    const uint32_t ret = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+    t_nl_active = 1;
+    const uint32_t dea = jr_lsw(ctx, 0x4940u + 0x2C), bea = dea >= 0x10000u ? env_be(dea + 4) : 0;
+    {   /* DS_NATIVE_JOBS=1: the native job in place of the emulated one, on this context */
+        const uint64_t q0 = jr_qpc();
+        if (spu_njob_live_run(ctx, pc)) {
+            if (s_cs_on) cs_note(bea, jr_ns(jr_qpc() - q0), 1);
+            ctx->pc = ret;
+            t_nl_active = 0;
+            return 1;
+        }
+    }
+    const int sh = jr_ds_shadow_run(ctx, 0, pc, ret);
+    const int ns = spu_njob_shadow_run(ctx);           /* the native job, its writes captured (DS_NATIVE_SHADOW=1) */
+    if (!sh && !ns && !s_cs_on) { t_nl_active = 0; return -1; }
+    const uint64_t q0 = jr_qpc();
+    jr_call_job(ctx, ret);
+    if (s_cs_on) cs_note(bea, jr_ns(jr_qpc() - q0), 0);
+    if (sh) jr_ds_shadow_compare();
+    if (ns) spu_njob_shadow_compare();
+    t_nl_active = 0;
+    return 1;
+}
+/* (Dead Souls 2026-12-01) DS_TASK_CENSUS=1: which SPURS kernel services each task calls -- an indirect branch
+ * from a task image (code at 0x3000, identified by its head against the EBOOT's 10 task images) to below 0x3000,
+ * the target found in the service table the kernel points at from LS 0x2FB8. Every 10 s: task, entry, count. */
+static int s_tc_on = -1;
+static const uint32_t s_tc_img[10] = { 0x01266F00u, 0x01268700u, 0x01268E80u, 0x0126A580u, 0x01273300u,
+                                       0x01274200u, 0x0127C780u, 0x012A4980u, 0x012CED00u, 0x012D9780u };
+static _Atomic unsigned long s_tc_n[10][96], s_tc_other[10];
+static void task_census(spu_context* ctx)
+{
+    const uint32_t pc = ctx->pc & SPU_LS_MASK, link = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+    if (pc >= 0x3000u || link < 0x3000u) return;
+    int k = 0;
+    for (; k < 10; k++) {
+        const uint32_t va = s_tc_img[k] + (k == 6 ? 0 : 0);   /* the ELF's first PT_LOAD is its code */
+        (void)va;
+        if (!memcmp(ctx->ls + 0x3000u, vm_base + s_tc_img[k] + 0x100u, 16)) break;   /* ELF header + phdrs: code at file 0x100 */
+    }
+    if (k == 10) return;
+    const uint32_t tab = jr_lsw(ctx, 0x2FB8u);
+    int e = -1;
+    if (tab && tab < 0x3FF00u) for (int j = 0; j < 96; j++) if ((jr_lsw(ctx, tab + 4u * j) & SPU_LS_MASK) == pc) { e = j; break; }
+    if (e >= 0) s_tc_n[k][e]++; else s_tc_other[k]++;
+    static unsigned long long t0; const unsigned long long now = jr_ms_now();
+    if (!t0) t0 = now;
+    if (now - t0 >= 10000) { t0 = now;
+        for (int a = 0; a < 10; a++) {
+            char b[700]; int o = 0;
+            for (int j = 0; j < 96; j++) if (s_tc_n[a][j]) o += snprintf(b + o, sizeof b - o, " +0x%X:%lu", 4 * j, (unsigned long)s_tc_n[a][j]);
+            if (o || s_tc_other[a]) fprintf(stderr, "[task-census] image %d (%08X): table entries%s; other targets %lu\n", a, s_tc_img[a], o ? b : " -", (unsigned long)s_tc_other[a]);
+        } }
+}
 int spu_jobrec_job_call(spu_context* ctx)
 {
+    if (t_sh_on) return 0;   /* (Dead Souls) the shadow run's own branches */
+    if (__builtin_expect(s_tc_on, 0)) { if (s_tc_on < 0) { const char* e = getenv("DS_TASK_CENSUS"); s_tc_on = e && *e == '1'; } if (s_tc_on > 0) task_census(ctx); }
     const int mode = g_spu_jobrec_mode;
+    if (g_spu_jobrec_learn) { const int r = nc_learn_hook(ctx); if (r >= 0) return r; }
     if (s_fn_ib && (mode & (SPU_JOBREC_RECORD | SPU_JOBREC_REPLAY | SPU_JOBREC_IBSEG))) {
         /* (Dead Souls) every indirect branch closes an open "-*" segment of this context and may open one */
         const uint32_t tgt = ctx->pc & SPU_LS_MASK & ~3u;
@@ -849,6 +1730,8 @@ int spu_jobrec_job_call(spu_context* ctx)
     if (s_ds) {
         ds_img = jr_ds_job_at(ctx, pc);
         if (!ds_img) return 0;
+        { static int chk = -1; if (__builtin_expect(chk < 0, 0)) chk = getenv("DS_JOBENV_CHECK") ? 1 : 0;
+          if (chk) jr_ds_jobenv_check(ctx, ds_img, pc); }
         /* (Dead Souls) a job of a module not being recorded runs untouched: wrapping every job call
          * for the statistics alone stalled the game for seconds at a time (2026-11-27) */
         if (!s_want[ds_img] && !s_ds_raw_wanted) return 0;
@@ -888,9 +1771,11 @@ int spu_jobrec_job_call(spu_context* ctx)
     t->active = 1; t->ctx = ctx; t->recording = rec; t->replaying = 0; t->depth0 = ctx->host_depth; t->skip = 0;
     uint64_t r0 = 0, r1 = 0;
     if (rec) { r0 = jr_qpc(); jr_rec_begin(t, ctx); r1 = jr_qpc(); }
+    const int sh_ran = ds_img ? jr_ds_shadow_run(ctx, ds_img, pc, ret) : 0;
     const uint64_t q0 = jr_qpc();
     jr_call_job(ctx, ret);
     const uint64_t q1 = jr_qpc();
+    if (sh_ran) jr_ds_shadow_compare();
     const uint64_t ns = jr_ns(q1 - q0);
     if (PS3_FT_ON() && ns >= ps3_ft_min_ns())   /* PS3_FTRACE + PS3_JOBSTAT: the job timeline */
         ps3_ft_span(PS3_FT_SPU_JOB, ctx->spu_id, (uint32_t)ovl, pc, jr_ns(q0), jr_ns(q1));
@@ -1211,6 +2096,10 @@ int spu_jobrec_rchcnt(spu_context* ctx, uint32_t ch, uint32_t* out)
 
 int spu_jobrec_wrch(spu_context* ctx, uint32_t ch, uint32_t v)
 {
+    if (__builtin_expect(t_sh_on, 0) && ctx == t_sh_ctx && !(ch >= 16 && ch <= 23)) {   /* shadow: non-DMA channel writes, logged */
+        static int n; if (n++ < 40) fprintf(stderr, "[shadow-ch] img %d wrch %u = %08X pc %05X\n", s_sh_img, ch, v, (unsigned)(ctx->pc & SPU_LS_MASK));
+        if (ch == 28 || ch == 30) return 1;   /* the out mailboxes (the event to the PPU): swallowed, the real job sends it */
+    }
     { jr_tls* t0 = jr_on(ctx); if (t0 && t0->replaying && jr_outputs() && jr_protocol_op(EV_WRCH, ch)) return 0; }
     if (__builtin_expect(gst_mine(ctx), 0)) gst_write(ctx, GST_WRCH, ch, v, 0, 0, NULL, 0);
     jr_tls* t = jr_on(ctx);
@@ -1242,8 +2131,15 @@ static int jr_dma_copies(uint32_t lsa, uint64_t ea, uint32_t size, uint32_t cmd,
     return mfc_is_get(cmd) || mfc_is_put(cmd);
 }
 
+int spu_njob_watching(spu_context* c);
+void spu_njob_real_put(spu_context* c, uint32_t ea, const uint8_t* src, uint32_t len, int atomic);   /* spu_njobs.c */
 int spu_jobrec_dma(spu_context* ctx, uint32_t lsa, uint64_t ea, uint32_t size, uint32_t cmd, int* rc)
 {
+    if (__builtin_expect(t_sh_on, 0) && ctx == t_sh_ctx) return jr_sh_dma(ctx, lsa, ea, size, cmd, rc);
+    if (__builtin_expect(g_spu_jobrec_learn, 0) && ((cmd & 0xF0u) == 0x20u || (cmd & 0xF0u) == 0x30u) && spu_njob_watching(ctx)) {
+        const uint32_t l = lsa & SPU_LS_MASK;   /* the real job of a natively shadowed one: its write, as made */
+        spu_njob_real_put(ctx, (uint32_t)ea, ctx->ls + l, size > SPU_LS_SIZE - l ? SPU_LS_SIZE - l : size, 0);
+    }
     { jr_tls* t0 = jr_on(ctx); if (t0 && t0->replaying && jr_outputs()) return 0; }   /* executes against primed guest memory */
     if (__builtin_expect(gst_mine(ctx), 0)) {
         const uint32_t l = lsa & SPU_LS_MASK, n = size > SPU_LS_SIZE - l ? SPU_LS_SIZE - l : (size > 0x4000u ? 0x4000u : size);
@@ -1299,6 +2195,45 @@ static int jr_is_atomic(uint32_t cmd)
 /* payload: LS line before (128), LS line after (128), resv_line after (128), resv_word after (8) */
 int spu_jobrec_atomic(spu_context* ctx, uint32_t cmd, int* handled)
 {
+    if (__builtin_expect(g_spu_jobrec_learn, 0) && (cmd == 0xB4 || cmd == 0xB0 || cmd == 0xB8) && spu_njob_watching(ctx))
+        spu_njob_real_put(ctx, ctx->mfc_eal & ~127u, ctx->ls + (ctx->mfc_lsa & SPU_LS_MASK & ~127u), 128, 1);
+    if (__builtin_expect(t_sh_on, 0) && ctx == t_sh_ctx) {   /* the shadow: reads pass, writes are faked */
+        /* the shadow sees its own lock-line writes (a job taking work items from a shared counter: GETLLAR,
+         * +1, PUTLLC, again): a GETLLAR of a line it wrote reads its own copy */
+        if (cmd == 0xD0) {
+            const uint32_t ea0 = ctx->mfc_eal & ~127u;
+            for (int k = 0; k < s_sh_novl; k++) if (s_sh_ovl_ea[k] == ea0) {
+                memcpy(ctx->ls + (ctx->mfc_lsa & SPU_LS_MASK & ~127u), s_sh_ovl[k], 128);
+                ctx->atomic_stat = 4; *handled = 1; return 1; }
+            return 0;
+        }
+        if (cmd != 0xB4 && cmd != 0xB0 && cmd != 0xB8) return 0;   /* only the lock-line writes are faked: GETLLAR and every other MFC command passing here (list DMA: GETL 0x44, PUTL...) run (2026-12-01: faking GETL failed dsje) */
+        t_sh_atom++;
+        /* which job, which line, what it would write: the first 40 of each (image, line) pair */
+        { static struct { int img; uint32_t line; unsigned n; } seen[32]; static int ns;
+          const uint32_t ea = ctx->mfc_eal & ~127u, lsa = ctx->mfc_lsa & SPU_LS_MASK & ~127u;
+          int k = 0; for (; k < ns; k++) if (seen[k].img == s_sh_img && seen[k].line == ea) break;
+          if (k == ns && ns < 32) { seen[ns].img = s_sh_img; seen[ns].line = ea; seen[ns].n = 0; ns++; }
+          if (k < 32 && seen[k].n++ < 6) {
+              char d[200]; int o = 0;
+              for (int b = 0; b < 128 && o < 180; b += 4) {
+                  uint32_t gv, lv; memcpy(&gv, vm_base + ea + b, 4); memcpy(&lv, ctx->ls + lsa + b, 4);
+                  if (gv != lv) o += snprintf(d + o, sizeof d - o, " +%02X:%08X->%08X", b, __builtin_bswap32(gv), __builtin_bswap32(lv)); }
+              fprintf(stderr, "[shadow-atomic] img %d cmd %02X line %08X pc %05X:%s\n", s_sh_img, cmd, ea, (unsigned)(ctx->pc & SPU_LS_MASK), o ? d : " (no change)");
+          } }
+        /* the line the job would have committed: compared like a PUT after the real job */
+        { const uint32_t ea2 = ctx->mfc_eal & ~127u, lsa2 = ctx->mfc_lsa & SPU_LS_MASK & ~127u;
+          int k = 0; for (; k < s_sh_novl; k++) if (s_sh_ovl_ea[k] == ea2) break;
+          if (k < s_sh_novl) {   /* the line again: its last value is what is compared */
+              memcpy(s_sh_ovl[k], ctx->ls + lsa2, 128);
+              if (s_sh_ovl_cap[k] >= 0) memcpy(t_sh_buf + t_sh_off[s_sh_ovl_cap[k]], ctx->ls + lsa2, 128);
+          } else if (t_sh_n < SH_MAXPUT && t_sh_used + 128u <= SH_BUF) {
+              t_sh_ea[t_sh_n] = ea2; t_sh_sz[t_sh_n] = 128; t_sh_off[t_sh_n] = t_sh_used;
+              memcpy(t_sh_buf + t_sh_used, ctx->ls + lsa2, 128); t_sh_used += 128;
+              if (s_sh_novl < 32) { s_sh_ovl_ea[s_sh_novl] = ea2; memcpy(s_sh_ovl[s_sh_novl], ctx->ls + lsa2, 128); s_sh_ovl_cap[s_sh_novl] = (int)t_sh_n; s_sh_novl++; }
+              t_sh_n++; } }
+        ctx->atomic_stat = (cmd == 0xB4) ? 0 : 2; *handled = 1; return 1;
+    }
     if (__builtin_expect(gst_mine(ctx), 0)) {
         const uint32_t ea = ctx->mfc_eal & ~127u;
         const int from_ls = cmd != 0xD0;   /* GETLLAR: the line in memory; PUTLLC/PUTLLUC/PUTQLLUC: the LS line */
@@ -1347,6 +2282,8 @@ int spu_jobrec_atomic(spu_context* ctx, uint32_t cmd, int* handled)
 /* payload: status after, rcv_evt[4], rcv_evt_n, rcv_evt_i */
 int spu_jobrec_stop(spu_context* ctx)
 {
+    if (__builtin_expect(t_sh_on, 0) && ctx == t_sh_ctx) {
+        static int n; if (n++ < 40) fprintf(stderr, "[shadow-ch] img %d stop %08X pc %05X\n", s_sh_img, ctx->stop_code, (unsigned)(ctx->pc & SPU_LS_MASK)); }
     if (__builtin_expect(gst_mine(ctx), 0)) gst_write(ctx, GST_STOP, ctx->stop_code & 0xFFFF, 0, 0, 0, NULL, 0);
     jr_tls* t = jr_on(ctx);
     if (!t) return 0;
@@ -2185,6 +3122,40 @@ static int jr_outputs_check(const jr_file* f, char* why, size_t wn)
     return 1;
 }
 
+
+/* (Dead Souls 2026-12-01, native job-chain runner step 2) PS3_JOBREPLAY_PRISTINE=<raw image file>@<hex EA>: before
+ * a replay, a job whose descriptor (r4) names that binary EA gets the PRISTINE image written over its code at
+ * code_base -- what a runner that loads a clean binary per job would give it -- instead of the image the
+ * emulated SPURS left there (jobs change their image's data area; ~80% start on a used one). With
+ * PS3_JOBREPLAY_OUTPUTS=1 the replay then says whether the job's outputs depend on that leftover state. */
+static void jr_pristine_binary(spu_context* ctx)
+{
+    static int st = -1; static uint8_t* img; static long img_n; static uint32_t img_ea; static _Atomic unsigned long n_done;
+    if (__builtin_expect(st < 0, 0)) {
+        st = 0;
+        const char* e = getenv("PS3_JOBREPLAY_PRISTINE");
+        if (e && *e) {
+            char path[1024]; snprintf(path, sizeof path, "%s", e);
+            char* at = strrchr(path, '@');
+            if (at) { *at = 0; img_ea = (uint32_t)strtoul(at + 1, 0, 16); }
+            FILE* fp = fopen(path, "rb");
+            if (fp) { fseek(fp, 0, SEEK_END); img_n = ftell(fp); fseek(fp, 0, SEEK_SET);
+                      img = (uint8_t*)malloc((size_t)img_n); if (fread(img, 1, (size_t)img_n, fp) == (size_t)img_n) st = 1; fclose(fp); }
+            fprintf(stderr, "[jobreplay] pristine binary %s (%ld B) for EA %08X: %s\n", path, img_n, img_ea, st ? "on" : "FAILED");
+        }
+    }
+    if (!st) return;
+    const uint32_t r4 = ctx->gpr[4]._u32[0] & SPU_LS_MASK;
+    uint32_t bea, bsz; memcpy(&bea, ctx->ls + r4 + 4, 4); memcpy(&bsz, ctx->ls + r4 + 8, 4);
+    bea = __builtin_bswap32(bea); bsz = (__builtin_bswap32(bsz) >> 16) * 16u;
+    if (bea != img_ea || !bsz) return;
+    if ((long)bsz > img_n) bsz = (uint32_t)img_n;
+    const uint32_t cb = ctx->code_base & SPU_LS_MASK;
+    if (cb + bsz > SPU_LS_SIZE) return;
+    memcpy(ctx->ls + cb, img, bsz);
+    n_done++;
+}
+
 static void jr_replay_one(const jr_file* f, jr_result* r, uint8_t* rec_ls, jr_slot* slot)
 {
     jr_tls* t = jr_tls_get();
@@ -2193,6 +3164,7 @@ static void jr_replay_one(const jr_file* f, jr_result* r, uint8_t* rec_ls, jr_sl
     jr_restore(ctx, f->st0);
     memcpy(ctx->gpr, f->gpr0, sizeof ctx->gpr);
     memcpy(ctx->ls, f->ls0, SPU_LS_SIZE);
+    jr_pristine_binary(ctx);
     t->active = 1; t->ctx = ctx; t->recording = 0; t->replaying = 1; t->skip = 0;
     t->f = f; t->cur[0] = t->cur[1] = 0; t->failed = 0; t->done = 0; t->why[0] = 0;
     t->seg_end = 0; t->seg_entry_skip = 0; t->seg_nrets = 0; t->seg_ret_i = 0;

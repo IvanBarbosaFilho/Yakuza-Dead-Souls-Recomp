@@ -36,6 +36,28 @@ rm -rf "$W/hdd1/cache"
 export PS3_TITLE="Yakuza: Dead Souls (ps3recomp LLE)"
 export PS3_HDD0_ROOT=$W/hdd0 PS3_HDD1_ROOT=$W/hdd1 PS3_DEV_FLASH=$W/no_flash PS3_NP_STRICT_OFFLINE=1
 export PS3_GAME_MODULE=${PS3_GAME_MODULE:-$W/build/libInfamous2Game.so}
+# (2026-12-01) native job-chain runner (DS_NATIVE_CHAIN=1): while the chain is emulated the shadow executor
+# checks job shapes the runner has not verified; verified ones are kept in work/nchain_shapes.txt
+# DS_NATIVE_SHADOW=1: differing native jobs saved as bench cases in work/njob_cases
+# (2026-12-01) default ON: native chain + native jobs (heavy map held 60). DS_NATIVE_CHAIN=0 DS_NATIVE_JOBS=0: emulated.
+# The native gs_task froze twice on 2026-12-01 (credit lost in its ring queue; --regs mem regen, since reverted); now default, see below.
+export DS_NATIVE_CHAIN=${DS_NATIVE_CHAIN:-1} DS_NATIVE_JOBS=${DS_NATIVE_JOBS:-1}
+# (2026-12-01) renderer port: the native draw emitter (0x00EABA74) and the gs task's hole blocks as direct records,
+# both checked in the heavy map (0 = off)
+export DS_PXN_DRAW=${DS_PXN_DRAW:-1} PXN_GS_BLOCK=${PXN_GS_BLOCK:-1}
+# (2026-12-01) the gs_task as a native thread (zz_nt_gs: torn-line guard, idle sleeps); heavy map 60 fps, main thread
+# 81 -> 71% (no SPU coherence on its ring). DS_GS_TASK_NATIVE=0: the emulated SPU task
+export DS_GS_TASK_NATIVE=${DS_GS_TASK_NATIVE:-1}
+# (2026-12-01) renderer port, step 2: calls per 5 s of the gfx layer draw functions ([pxd] lines), passively
+export DS_PXD_CENSUS=${DS_PXD_CENSUS:-0} DS_GFX_CENSUS=${DS_GFX_CENSUS:-0} DS_GS_TYPE_STAT=${DS_GS_TYPE_STAT:-0}   # (off: ~3-5% of the main thread at 6000 draws/frame)
+# the draw engine's delta counters ([delta] lines: draws/frame, what each draw had to recompute and why)
+export PS3RECOMP_ENG_DELTA_STATS=${PS3RECOMP_ENG_DELTA_STATS:-1}
+# shader program misses/hits every 600 frames ([progstats]): what a direct shader identity would save
+export PS3RECOMP_ENG_PROG_STATS=${PS3RECOMP_ENG_PROG_STATS:-0}   # (off: ~4% of the draw engine in crowds)
+if [ "${DS_NATIVE_SHADOW:-0}" = 1 ]; then mkdir -p "$W/njob_cases"; export DS_NATIVE_SHADOW_DUMP=${DS_NATIVE_SHADOW_DUMP:-$W/njob_cases}; fi
+if [ "${DS_NATIVE_CHAIN:-0}" = 1 ]; then
+  export DS_NATIVE_CHAIN_SHAPES_FILE=${DS_NATIVE_CHAIN_SHAPES_FILE:-$W/nchain_shapes.txt}
+fi
 # Kenzan GPU sync (engine/libs/video/cellGcmSys.c "(Kenzan)"): the flip-sequence semaphore 3 nobody releases.
 export GCM_SEMA_ACQUIRE=${GCM_SEMA_ACQUIRE:-1} GCM_SEMA_ACQUIRE_MS=${GCM_SEMA_ACQUIRE_MS:-50}
 # Rumble off: with it on, 2 of 2 boots died in malloc ("unaligned tcache chunk", heap corrupted before the
@@ -55,7 +77,7 @@ export PS3RECOMP_VK_THREADED=${PS3RECOMP_VK_THREADED:-1}
 # (Dead Souls) the RSX on two threads (rsx_split.c, ported to Linux 2026-11-27): FIFO walk + dispatch on
 # one, the draw engine on another. Crowded fight 51.6 -> 54.9 fps; walker 30%, engine 40% of a core.
 # 2026-11-28: off by default at the user's request (PS3_RSX_SPLIT=1 ./run.sh turns it back on)
-export PS3_RSX_SPLIT=${PS3_RSX_SPLIT:-0}
+export PS3_RSX_SPLIT=${PS3_RSX_SPLIT:-1}   # 2026-12-01: back on (heavy map: engine 70% + walker 32% instead of one thread at 88%)
 # (Dead Souls) which SPU last wrote a corrupt command-ring word, printed with "FIFO JUMP to unmapped IO" --
 # the FIFO-corruption hunt (2026-11-27). Off by default since the corruption was fixed (recycle park
 # rule): perf showed it at ~1.6% of the gs_task thread (a note and a clock read per SPU PUT). The engine
@@ -63,7 +85,7 @@ export PS3_RSX_SPLIT=${PS3_RSX_SPLIT:-0}
 [ -n "${DS_FIFO_WRITERS:-}" ] && export DS_FIFO_WRITERS
 # (Dead Souls) the fragment-program memo sized for this game (engine default 8, tuned on inFAMOUS 2):
 # the heavy map binds well over 64 programs a frame; 8 -> 64 took its program lookups 4.3 -> 1.0 ms a frame
-export PS3RECOMP_ENG_FP_MEMO=${PS3RECOMP_ENG_FP_MEMO:-192}
+export PS3RECOMP_ENG_FP_MEMO=${PS3RECOMP_ENG_FP_MEMO:-2048}   # (2026-12-01) heavy map: ~1460 bindings a frame
 # (Dead Souls) the game's own MLAA (Edge Post, SPU image 6): with the write-back off the frame never
 # reaches guest memory, so the SPUs anti-aliased a stale image and the GPU never read the result
 # (checked 2026-11-27: its writes painted magenta never showed; frames bit-identical with it off).
@@ -82,7 +104,10 @@ fi
 # flip per vblank) is the pace. With both clocks a frame a little over 16.7 ms waited for the next beat
 # (heavy map ~55 fps); with one: 60 locked there. GCM_FLIP_IMMEDIATE=0 PS3RECOMP_FPS_CAP=60 = before.
 export GCM_FLIP_IMMEDIATE=${GCM_FLIP_IMMEDIATE:-1}
-# the host cap only as a safety net above 60 (a screen the guest does not pace): it never holds a 60 fps frame
+# (2026-12-01) host cap OFF by default: at 65 it held the second of two back-to-back flips ~14 ms (heavy map,
+# native jobs: frames alternating 13/27 ms, 52 fps); the guest flip limiter already paces at 60 (menu: 60/s either way)
+# 2026-12-01: cap 0 froze once (gs_task native spinning on yields); back to 65, now with one frame of credit
+# (PS3RECOMP_FPS_CAP_CREDIT, rsx_vulkan_backend.c vk_frame_limit) so a frame after a late one is not held
 export PS3RECOMP_FPS_CAP=${PS3RECOMP_FPS_CAP:-65}
 # (Dead Souls) the game's own pace: at most one flip per vblank (engine cellGcmSys.c PS3_FLIP_LIMIT,
 # what RPCS3's frame limiter does; without it light scenes ran up to 118 flips/s at 2x speed), and
@@ -127,8 +152,10 @@ mkdir -p "$PS3RECOMP_SPIRV_CACHE"
 # (2026-11-30) whole-pipeline timeline for a play session: with work/ftrace_armed present (and not a test run) the
 # frame tracer (PS3_FTRACE) is armed but off; touch work/ftrace_go to record 10 s; written at exit to work/logs/ftrace_<time>.txt
 if [ -f "$W/ftrace_armed" ] && [ -z "${KZ_TIMEOUT:-}" ] && [ -z "${PS3_FTRACE:-}" ]; then
-  export PS3_FTRACE=0:10:$W/logs/ftrace_$(date +%Y%m%d-%H%M%S).txt PS3_FTRACE_TRIGGER=$W/ftrace_go; rm -f "$W/ftrace_go"
+  export PS3_FTRACE=0:40:$W/logs/ftrace_$(date +%Y%m%d-%H%M%S).txt PS3_FTRACE_TRIGGER=$W/ftrace_go; rm -f "$W/ftrace_go"
 fi
+# (2026-12-01) live A/B of the dsja hand natives (occlusion 0x0FD8, camera test 0x1588): work/dsjahand_off present = off
+export DS_DSJA_HAND_OFF_FILE=${DS_DSJA_HAND_OFF_FILE-$W/dsjahand_off}
 # (2026-11-30) live A/B of the gs command block store (func_00E99380 hand patch): work/cmdblock_off present = off
 export DS_CMDBLOCK_OFF_FILE=${DS_CMDBLOCK_OFF_FILE-$W/cmdblock_off}
 # (2026-11-30) live A/B of the PPU->SPU notify split (spu_coherency.c): work/cohsplit_on present = split on,

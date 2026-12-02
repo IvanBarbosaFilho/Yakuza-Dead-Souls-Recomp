@@ -36,6 +36,7 @@
  * entries in place).
  */
 
+static unsigned long s_dl_surfreg[0x800];   /* (renderer port) DLG_SURF register changes per register */
 static int s_dl_on = -1;        /* 1 on (default), 0 off, -1 not initialised */
 static int s_dl_verify;         /* PS3RECOMP_ENG_DELTA_VERIFY */
 static int s_dl_stats;          /* the 5 s counters */
@@ -302,6 +303,7 @@ static u32 dl_scan(void)
                     s_dl.regs[s_dl.nregs++] = ((b * 16u + i) * 4u) | (rg ? 0u : 0x80000000u);
                 if (rg) {
                     grp |= rg;
+                    if (rg & DLG_SURF) s_dl_surfreg[(b * 16u + i) & 0x7FFu]++;   /* (renderer port) which target registers change */
                     if (__builtin_expect(s_dl_cost != 0, 0) && (rg & DLG_TEX)) {   /* (fastdraw) which unit, which field */
                         const u32 reg = (b * 16u + i) * 4u;
                         if (reg >= 0x1A00u && reg < 0x1C00u) {
@@ -684,6 +686,13 @@ static void dl_frame_report_ex(int final)
         if (cp && k > 0 && k < (int)sizeof line - 2) k += snprintf(line + k, sizeof line - (size_t)k, ")");
         if (s_dl_verify && k > 0 && k < (int)sizeof line - 40)
             k += snprintf(line + k, sizeof line - (size_t)k, "; verify: %llu differences", (unsigned long long)s_dlc.vdiff);
+        /* (renderer port) the target registers whose values change most */
+        if (k > 0 && k < (int)sizeof line - 200) {
+            k += snprintf(line + k, sizeof line - (size_t)k, "; target regs changed:");
+            for (int r = 0; r < 8; r++) { u32 best = 0; for (u32 x = 1; x < 0x800u; x++) if (s_dl_surfreg[x] > s_dl_surfreg[best]) best = x;
+                if (!s_dl_surfreg[best]) break; k += snprintf(line + k, sizeof line - (size_t)k, " %04X:%lu", best * 4u, s_dl_surfreg[best]); s_dl_surfreg[best] = 0; }
+            memset(s_dl_surfreg, 0, sizeof s_dl_surfreg);
+        }
     } else {
         k = snprintf(line, sizeof line, "[delta] %.1f s: OFF (PS3RECOMP_ENG_DELTA=0); %.0f draws/frame (%u frames); sink_end %.3f us/draw",
                      sec, frames ? (double)s_dlc.timed / frames : 0.0, frames, us);

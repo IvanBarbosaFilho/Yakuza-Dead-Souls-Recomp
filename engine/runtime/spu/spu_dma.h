@@ -300,6 +300,39 @@ static inline int spu_poison_dma_on(void)
  * Execute a single DMA transfer between local store and main memory.
  * Returns 0 on success, -1 on error.
  */
+/* (Dead Souls 2026-12-01) DS_GET_SAME (default 0 -- measured: the job chain loads each binary at a rotating LS address, only ~5% of the GETs find their bytes already there): the SPURS job chain DMAs a job's whole binary into
+ * local store before EVERY job (dsja: 38 KB in 3 GETs, ~5700 jobs/s in a crowded map = ~200 MB/s of
+ * copies, each also run through the overlay bookkeeping). The lifted code does not execute those bytes,
+ * and the job's local store usually still holds them, unchanged, from its previous run. A GET from the
+ * raw jobs' range (DS_GET_SAME_EA=<lo>:<hi>, default the six EBOOT jobs) of >= 4 KB whose bytes already
+ * equal local store is skipped: 1 = the copy only, 2 = the copy and the overlay note (the span is still
+ * the registered one: same bytes at the same place). Any byte the previous job changed makes the
+ * compare fail and the GET runs as before. 0 = off. DS_GET_SAME_STAT=1: counts every 10 s. */
+static inline int ds_get_same(uint32_t ea, const uint8_t* ls_ptr, const uint8_t* ea_ptr, uint32_t size)
+{
+    int _ds_same = 0;
+    { static int mode = -1; static uint32_t slo, shi;
+      if (__builtin_expect(mode < 0, 0)) {
+          const char* e = getenv("DS_GET_SAME"); mode = e ? atoi(e) : 0;   /* default OFF: the job chain rotates load addresses, ~5% hit */
+          const char* r = getenv("DS_GET_SAME_EA"); slo = 0x01241400u; shi = 0x01277000u;
+          if (r) { char* d; slo = (uint32_t)strtoul(r, &d, 16); if (*d == ':') shi = (uint32_t)strtoul(d + 1, 0, 16); }
+      }
+      if (mode && size >= 0x1000u && ea >= slo && ea + size <= shi &&
+          !memcmp(ls_ptr, ea_ptr, size)) _ds_same = mode;
+      { static int st = -1; if (__builtin_expect(st < 0, 0)) st = getenv("DS_GET_SAME_STAT") ? 1 : 0;
+        if (st && size >= 0x1000u && ea >= slo && ea + size <= shi) {
+            static _Atomic unsigned long n_same, n_diff, b_same; static _Atomic unsigned long long t0;
+            if (_ds_same) { n_same++; b_same += size; } else n_diff++;
+            extern unsigned long long ps3_ms_now(void);
+            const unsigned long long now = ps3_ms_now();
+            if (!t0) t0 = now;
+            if (now - t0 >= 10000) { t0 = now;
+                fprintf(stderr, "[get-same] 10 s: %lu job-binary GETs skipped (%.1f MB), %lu copied\n",
+                        (unsigned long)n_same, b_same / 1048576.0, (unsigned long)n_diff);
+                n_same = n_diff = b_same = 0; } } } }
+    return _ds_same;
+}
+
 static inline int mfc_do_transfer_raw(spu_context* spu, uint32_t lsa, uint64_t ea,
                                    uint32_t size, uint32_t cmd)
 {
@@ -736,8 +769,9 @@ static inline int mfc_do_transfer_raw(spu_context* spu, uint32_t lsa, uint64_t e
                            (uint32_t)spu->pc, spu->image_id, (int)spu->resident_ovl, (int)spu->resident_task);
                   fputs(b, stderr);
               } } }
+        const int _ds_same = ds_get_same((uint32_t)ea, ls_ptr, (const uint8_t*)ea_ptr, size);
         /* GET: main memory -> local store */
-        spu_get_copy(ls_ptr, (const uint8_t*)ea_ptr, size);   /* (spurt3) PS3_SPU_GET_WIDE */
+        if (!_ds_same) spu_get_copy(ls_ptr, (const uint8_t*)ea_ptr, size);   /* (spurt3) PS3_SPU_GET_WIDE */
         SPU_EDGE_VP_AFTER_GET(ls_ptr, size);   /* (edgevp) */
         /* SPU_STACKEA_WATCH (b): scan the just-loaded payload for a 0xD00Cxxxx
          * dword = the completion-word EA arriving in a job buffer. */
@@ -794,7 +828,7 @@ static inline int mfc_do_transfer_raw(spu_context* spu, uint32_t lsa, uint64_t e
         /* Swappable-overlay tracking: a GET from a registered overlay source
          * (by EA or by content signature) marks that overlay's lifted
          * functions resident for this context. */
-        { extern void spu_overlay_note_get(spu_context*, uint32_t, const uint8_t*, uint32_t);
+        if (_ds_same != 2) { extern void spu_overlay_note_get(spu_context*, uint32_t, const uint8_t*, uint32_t);
           spu_overlay_note_get(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size); }
         /* SPU_LS_WATCH: a DMA GET landing on a watched LS line is how the PPU
          * delivers commands into the SPU's queue (bypasses spu_ls_write128).
@@ -1049,9 +1083,10 @@ static inline int mfc_do_transfer_lean(spu_context* spu, uint32_t lsa, uint64_t 
       if (spu->image_id == 22 && mfc_is_get(cmd) && size > 0x100)
           g_cri_video_dma = 1; }
     if (mfc_is_get(cmd)) {
-        spu_get_copy(ls_ptr, (const uint8_t*)ea_ptr, size);   /* (spurt3) PS3_SPU_GET_WIDE */
+        const int _ds_same = ds_get_same((uint32_t)ea, ls_ptr, (const uint8_t*)ea_ptr, size);   /* (Dead Souls) */
+        if (!_ds_same) spu_get_copy(ls_ptr, (const uint8_t*)ea_ptr, size);   /* (spurt3) PS3_SPU_GET_WIDE */
         SPU_EDGE_VP_AFTER_GET(ls_ptr, size);   /* (edgevp) */
-        { extern void spu_overlay_note_get(spu_context*, uint32_t, const uint8_t*, uint32_t);
+        if (_ds_same != 2) { extern void spu_overlay_note_get(spu_context*, uint32_t, const uint8_t*, uint32_t);
           spu_overlay_note_get(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size); }
         /* no SPU_LS_WATCH (known once read): no out-of-line list call per GET */
         if (__builtin_expect(g_spu_ls_watch_n != 0, 0)) { int _n; unsigned* _w = spu_ls_watch_list(&_n);
@@ -1134,7 +1169,7 @@ static inline int mfc_do_transfer_lean(spu_context* spu, uint32_t lsa, uint64_t 
 static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                                   uint32_t size, uint32_t cmd)
 {
-    if (__builtin_expect(g_spu_jobrec_mode != 0, 0)) {
+    if (__builtin_expect(SPU_JR_HOOKS() != 0, 0)) {
         int rc;
         if (spu_jobrec_dma(spu, lsa, ea, size, cmd, &rc)) return rc;
     }

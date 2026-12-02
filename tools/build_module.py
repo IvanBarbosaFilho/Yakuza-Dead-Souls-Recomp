@@ -182,7 +182,7 @@ def linux_flags(group, port, tk, a, src=""):
         if group == "mod":
             defs += ['-DPS3_MODULE_KIT="%s"' % a.kit]
     f += pgo_flags(a, "linux")
-    if "zz_gs_native" in (src or ""):
+    if "zz_gs_native" in (src or "") or "zz_nj_" in (src or "") or "zz_nt_" in (src or ""):   # zz_nj_*: whole SPU jobs (tools/portmap/spujob2c.py)
         # the generated gs_task region (tools/gs_task/gsnative.py) is one very large function: clang's
         # vectorizers grow without bound on it (>10 min at -O1/-O2); without them -O2 takes ~3 min
         f += ["-fno-slp-vectorize", "-fno-vectorize"]

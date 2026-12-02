@@ -36,8 +36,18 @@ struct spu_context;
 #define SPU_JOBREC_REPLAY 2
 #define SPU_JOBREC_STATS  4
 #define SPU_JOBREC_IBSEG 16   /* (Dead Souls) segments opened/closed by indirect branches: the hooks on for a window */
+#define SPU_JOBREC_LEARN 32   /* (Dead Souls) DS_NATIVE_CHAIN=1: the shadow checks job shapes the runner has not verified */
 #define SPU_JOBREC_TRACE  8   /* (Dead Souls) DS_GSTRACE: the dynamic trace of one SPU image (spu_jobrec.c) */
 extern volatile int g_spu_jobrec_mode;
+/* (Dead Souls 2026-12-01) the native job-chain runner's shape learning: the job-entry, DMA, atomic, channel-write
+ * and stop hooks without g_spu_jobrec_mode (which turns the lifted code's inline channel fast paths off -- the
+ * menu then stalls for seconds at a time). Engine only; the game module's inline copies see the mode alone. */
+#if defined(PS3_GAME_MODULE)
+#define SPU_JR_HOOKS() (g_spu_jobrec_mode)
+#else
+extern volatile int g_spu_jobrec_learn;
+#define SPU_JR_HOOKS() (g_spu_jobrec_mode | g_spu_jobrec_learn)
+#endif
 
 /* spu_indirect_branch: a job call is run (wrapped) here; 1 = done, the caller returns. */
 int spu_jobrec_job_call(struct spu_context* ctx);

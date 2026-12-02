@@ -4468,7 +4468,12 @@ static void vk_frame_limit(void)
      * 33 ms, every slow frame a 30 fps one (heavy map: 4.6 ms mean, 16 ms max in this sleep, 53 fps
      * with the RSX thread half idle). PS3RECOMP_FPS_CAP_BEAT=1: the old fixed beat. */
     static int beat = -1; if (beat < 0) { const char* e = getenv("PS3RECOMP_FPS_CAP_BEAT"); beat = e && *e == '1'; }
+    /* (2026-12-01) one frame of credit: a frame after a late one goes at once (the beat keeps one period of debt).
+     * Without it a flip that came 2 ms after a late one waited ~14 ms (heavy map: frames 13/27 ms, 52 fps).
+     * PS3RECOMP_FPS_CAP_CREDIT=0: the restart-on-late rule above. */
+    static int credit = -1; if (credit < 0) { const char* e = getenv("PS3RECOMP_FPS_CAP_CREDIT"); credit = !(e && *e == '0'); }
     if (beat) { if (!t || n - t > per) t = n; else t += per; }
+    else if (credit) { if (!t) t = n; else { t += per; if (n - t > per) t = n - per; } }
     else if (!t || n >= t + per) t = n; else t += per;
     next.tv_sec = t / 1000000000ll; next.tv_nsec = t % 1000000000ll;
     if (t > n) clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);

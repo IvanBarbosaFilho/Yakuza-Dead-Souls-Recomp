@@ -3640,10 +3640,11 @@ static void eng_vpgen_set(int id, int v) { (void)id; __atomic_store_n(&s_vpgen_o
  * its constants move. (Measured and dropped: one entry per ADDRESS -- the
  * city puts several programs at one address in turn -- and a 128-entry memo,
  * whose misses each cleared a cold 32 KB block: both slower than before.) */
-#define ENG_FP_MEMO_MAX 256u   /* (Dead Souls) 64 -> 256: the heavy map binds more than 64 programs a frame */
+#define ENG_FP_MEMO_MAX 2048u  /* (Dead Souls) 64 -> 256: the heavy map binds more than 64 programs a frame; 2048
+                                * (2026-12-01): ~1460 bindings a frame, 700 a frame missed a 192-entry memo */
 static int s_fp_kpatch = -1;
-static u16 s_fp_hint[4096];                     /* key hash -> slot + 1 (kpatch, and (Dead Souls) the plain path) */
-#define ENG_FP_HINT(key) ((u32)(((key) * 0x9E3779B97F4A7C15ull) >> 52))
+static u16 s_fp_hint[16384];                     /* key hash -> slot + 1 (kpatch, and (Dead Souls) the plain path) */
+#define ENG_FP_HINT(key) ((u32)(((key) * 0x9E3779B97F4A7C15ull) >> 50))
 static eng_fp_memo s_fp_memo[ENG_FP_MEMO_MAX];
 static u64 s_fp_key[ENG_FP_MEMO_MAX];           /* loc << 32 | off */
 static u32 s_fp_sz[ENG_FP_MEMO_MAX];            /* 0: unused */
@@ -3740,7 +3741,8 @@ static inline int eng_cmemo_on(void)
     }
     return s_cmemo_on;
 }
-#define ENG_FPC_SIZE 4096u   /* (Dead Souls) 256 -> 4096: 39% of the heavy map's content lookups collided */
+#define ENG_FPC_SIZE 16384u  /* (Dead Souls) 256 -> 4096: 39% of the heavy map's content lookups collided; 4096 -> 16384
+                                * and two ways (2026-12-01): still 14% of re-seen programs analysed again */
 typedef struct {
     u64 h; u32 size;                /* size 0: empty */
     u8* bytes;
@@ -3750,7 +3752,7 @@ typedef struct {
     u32 bcap;                       /* (track C) PS3_RSX_GROWBUF: bytes the `bytes` buffer holds */
 } eng_fpc_entry;
 static eng_fpc_entry s_fpc[ENG_FPC_SIZE];
-#define ENG_VPC_SIZE 1024u   /* (Dead Souls) 128 -> 1024, the same collisions (47%) */
+#define ENG_VPC_SIZE 4096u   /* (Dead Souls) 128 -> 1024, the same collisions (47%); 4096 and two ways (2026-12-01) */
 typedef struct {
     u64 h; u32 instrs, cap;         /* instrs 0: empty; cap: instructions bytes holds */
     u8* bytes;
@@ -3884,7 +3886,14 @@ static const eng_vp_memo* eng_vp_current(void)
         uc = m->bytes;                      /* hash, compare and analyse the one copy */
         ch = eng_khash(uc, instrs * 16u, 0xBB67AE8584CAA73Bull);
         eng_prog_stats_note(0, ch ^ instrs);
-        ce = &s_vpc[(u32)(ch >> 40) & (ENG_VPC_SIZE - 1u)];
+        {   /* two ways, as the fragment programs' */
+            eng_vpc_entry* const c0 = &s_vpc[(u32)(ch >> 40) & (ENG_VPC_SIZE - 1u)];
+            eng_vpc_entry* const c1 = &s_vpc[((u32)(ch >> 40) & (ENG_VPC_SIZE - 1u)) ^ 1u];
+            static u32 s_vpc_rr;
+            if (c1->instrs == instrs && c1->h == ch && c1->bytes && !memcmp(c1->bytes, uc, instrs * 16u)) ce = c1;
+            else if (c0->instrs == instrs && c0->h == ch) ce = c0;
+            else ce = !c0->instrs ? c0 : !c1->instrs ? c1 : ((++s_vpc_rr & 1u) ? c0 : c1);
+        }
         if (ce->instrs == instrs && ce->h == ch && ce->bytes && !memcmp(ce->bytes, uc, instrs * 16u)) {
             m->hash = ce->hash;
             m->input_mask = ce->input_mask;
@@ -3994,7 +4003,7 @@ static const eng_fp_memo* eng_fp_current(void)
             return m;
         }
     }
-    for (u32 i = 0; i < s_fp_cap; i++) {
+    for (u32 i = 0; i < (s_fp_cap > 256u ? 0u : s_fp_cap); i++) {   /* a large memo: the index alone (no scan) */
         if (!s_fp_sz[i] || s_fp_key[i] != key) continue;
         eng_fp_memo* m = &s_fp_memo[i];
         const u8* uc = eng_guest_ptr(NULL, loc, off, m->size);
@@ -4023,6 +4032,9 @@ static const eng_fp_memo* eng_fp_current(void)
     }
 
     u32 v = 0;
+    if (s_fp_cap > 256u) {   /* a large memo: round robin (no scan) */
+        static u32 rr; v = rr++ % s_fp_cap;
+    } else
     for (u32 i = 1; i < s_fp_cap; i++)
         if (s_fp_use[i] < s_fp_use[v]) v = i;
     eng_fp_memo* m = &s_fp_memo[v];
@@ -4050,7 +4062,14 @@ static const eng_fp_memo* eng_fp_current(void)
         uc = m->bytes;                      /* hash, compare and analyse the one copy */
         ch = eng_khash(uc, size, 0x6A09E667F3BCC909ull);
         eng_prog_stats_note(1, ch ^ size);
-        ce = &s_fpc[(u32)(ch >> 40) & (ENG_FPC_SIZE - 1u)];
+        {   /* two ways: the slot and its pair; a miss fills an empty one, else alternates */
+            eng_fpc_entry* const c0 = &s_fpc[(u32)(ch >> 40) & (ENG_FPC_SIZE - 1u)];
+            eng_fpc_entry* const c1 = &s_fpc[((u32)(ch >> 40) & (ENG_FPC_SIZE - 1u)) ^ 1u];
+            static u32 s_fpc_rr;
+            if (c1->size == size && c1->h == ch && c1->bytes && !memcmp(c1->bytes, uc, size)) ce = c1;
+            else if (c0->size == size && c0->h == ch) ce = c0;
+            else ce = !c0->size ? c0 : !c1->size ? c1 : ((++s_fpc_rr & 1u) ? c0 : c1);
+        }
         if (ce->size == size && ce->h == ch && ce->bytes && !memcmp(ce->bytes, uc, size)) {
             m->structural = ce->structural;
             m->constants_ok = ce->constants_ok;
@@ -9344,6 +9363,13 @@ void rsx_draw_engine_method(u32 method, u32 arg)
 
 /* rsx_draw_engine_method for a whole header (cellGcmSys's walker: only for
  * methods whose mask leaves them unchanged over the burst, < 0x2000). */
+void rsx_dispatch_vp_hdrs(rsx_dispatch* rsx, const u32* const* w, const u32* cnt, u32 nh);
+int rsx_draw_engine_vp_hdrs(const u32* const* w, const u32* cnt, u32 nh)   /* 0: the plain way (seen counters on) */
+{
+    if (!g.ready || !g.rsx.no_seen) return 0;
+    rsx_dispatch_vp_hdrs(&g.rsx, w, cnt, nh);
+    return 1;
+}
 void rsx_draw_engine_burst(u32 method, int incr, const u32* be_words, u32 count)
 {
     if (!g.ready) return;
