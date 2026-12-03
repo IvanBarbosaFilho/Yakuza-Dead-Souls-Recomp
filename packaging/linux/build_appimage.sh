@@ -95,7 +95,7 @@ Icon=kenzan
 Categories=Game;
 Terminal=false
 EOF
-cp "$D/packaging/linux/kenzan.png" "$APP/kenzan.png"
+cp "$D/packaging/linux/deadsouls.png" "$APP/kenzan.png"
 ln -sf kenzan.png "$APP/.DirIcon"
 cp "$D/launcher/assets/OFL-ShipporiMincho.txt" "$APP/usr/share/licenses/"
 

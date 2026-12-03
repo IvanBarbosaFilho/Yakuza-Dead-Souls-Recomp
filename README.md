@@ -1,67 +1,63 @@
-<div align="center">
+<p align="center">
+  <img src="packaging/linux/deadsouls.png" width="160" alt="Dead Souls Recomp logo">
+</p>
 
-# Ryu ga Gotoku Kenzan!: native PC port
+<h1 align="center">Yakuza Dead Souls Recomp</h1>
 
-**Like a Dragon: Kenzan! (PS3, 2008), recompiled into a real PC program for Linux and Windows, in English.**<br>
+**Yakuza: Dead Souls (PS3, 2012), recompiled into a real PC program for Linux and Windows.**<br>
 No emulator while you play.
 
-[![Latest release](https://img.shields.io/github/v/release/IvanBarbosaFilho/Yakuza-Kenzan-Recomp?label=latest&color=f2b200)](../../releases/latest)
+[![Latest release](https://img.shields.io/github/v/release/IvanBarbosaFilho/Yakuza-Dead-Souls-Recomp?label=latest&color=b0221e)](../../releases/latest)
 [![Linux](https://img.shields.io/badge/Linux-AppImage-FCC624?logo=linux&logoColor=black)](#linux)
 [![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?logo=windows&logoColor=white)](#windows)
 [![Renderer: Vulkan](https://img.shields.io/badge/renderer-Vulkan-AC162C?logo=vulkan&logoColor=white)](#how-it-works)
-[![60 / 120 FPS](https://img.shields.io/badge/frame%20rate-30%20%E2%80%A2%2060%20%E2%80%A2%20120-6250d6)](#what-you-get)
-[![English](https://img.shields.io/badge/language-English-1baf7a)](#credits)
+[![60 FPS](https://img.shields.io/badge/frame%20rate-60%20FPS-6250d6)](#what-you-get)
 
-</div>
-
-> **Beta.** The whole game boots and plays, minigames included, but it has only been played through by a few
-> people on a few PCs. Please [report](../../issues) what you find.
+> **Beta.** The game boots and plays through on Linux, but only a few people on a few PCs have played it. Please
+> [report](../../issues) what you find.
+>
+> **Windows: known issue.** On some PCs the game can freeze on the first loading screen. We are working on it;
+> the Linux build is not affected.
 
 ## What this is
 
-Kenzan! never left Japan and never got a PC version. This port takes the game's PS3 code (the PowerPC main
-program and its SPU programs), translates it into C/C++ and compiles it for the PC. The game then runs directly on
-your CPU, with its graphics drawn through Vulkan, at 1080p and up, at 30, 60 or 120 FPS.
-
-It plays in English thanks to the community translation patch ([credits](#credits)), which the launcher applies
-for you when it installs the game.
+Yakuza: Dead Souls never got a PC version. This port takes the game's PS3 code (the PowerPC main program and its
+SPU programs), translates it into C/C++ and compiles it for the PC. The game then runs directly on your CPU, with
+its graphics drawn through Vulkan, at 1080p and up, at 60 FPS.
 
 > **You need your own copy of the game.** The release contains the port (the engine, the launcher and the
 > game's recompiled code) but **no game data**: models, textures, sound, video and text all come from your own
-> disc, and the English text from the translation patch.
+> disc.
 
 ## Install
 
 1. Download the release for your system from the [latest release](../../releases/latest):
-   - **Linux:** `Kenzan-x86_64.AppImage`
-   - **Windows:** `Kenzan-Windows.zip`, unpacked into a folder on a local drive, for example `C:\Games\Kenzan`
-     (not *Program Files*).
-2. Start it (`Kenzan-x86_64.AppImage`, or `Kenzan Launcher.exe` on Windows) and open the **Install** tab.
-3. Pick **your game** (the disc image `.iso`, or the extracted disc folder that holds `PS3_GAME`) and the
-   **English translation patch** (its `.7z`, or its extracted folder). Press **Install**.
+   - **Linux:** `DeadSouls-x86_64.AppImage`
+   - **Windows:** `DeadSouls-Windows.zip`, unpacked into a folder on a local drive, for example
+     `C:\Games\DeadSouls` (not *Program Files*).
+2. Start it (`DeadSouls-x86_64.AppImage`, or `Dead Souls Launcher.exe` on Windows). The first time, it opens on
+   the **Install** tab.
+3. Pick **your game**: the disc image (`.iso`) or the extracted disc folder that holds `PS3_GAME`. Press
+   **Install**.
 4. Press **Play**.
 
-The install copies the disc and applies the translation into the port's own folder, then checks the result
-against the executable the port was recompiled from, before it replaces anything. It needs about 23 GB of free
-space and takes a few minutes. Your disc image and the patch file are only read, never changed.
+The install copies the game into the port's own folder and checks every file against the disc the port was
+recompiled from. It needs about 22 GB of free space and takes a few minutes. Your disc image is only read, never
+changed.
 
 ## What you need
 
-- **Ryu ga Gotoku Kenzan!**, the Japanese PS3 disc **BLJM60064** (v1.00), as a decrypted disc image (`.iso`)
-  or its extracted folder.
-- The **English translation patch** for BLJM60064 (`Ryu_Ga_Gotoku_Kenzan_Translation_Patch`).
+- **Yakuza: Dead Souls**, the North American PS3 disc **BLUS30826** (v1.00), as a decrypted disc image (`.iso`)
+  or its extracted folder. The European and Japanese releases and the PSN version are not supported.
 - **A PC with:** 64-bit Linux or Windows 10/11, a CPU with AVX2 (Intel 4th gen / AMD Ryzen or newer), a
   graphics card with Vulkan, 16 GB RAM, about 25 GB of free disk space.
 
 ## What you get
 
-- **60 FPS** (the default) or **120 FPS** for the whole game, at its original speed, with the
-  [community frame-rate patches](#credits) built in, minigames included. 30 FPS plays the game as shipped.
+- **60 FPS** for the whole game, at its original speed, with the [community frame-rate patch](#credits) built in.
 - **Native 1080p and up:** internal resolution 720p / 1080p / 1440p / 4K, with SMAA or FXAA, MSAA, sharpening
   and anisotropic filtering.
-- **All the minigames:** shogi, mahjong, hanafuda, karuta, chō-han and the other dice games, bowling, the turtle
-  race, the archery and the rest. They are recompiled like the main game.
-- **Any controller, plug and play,** or keyboard and mouse; every button can be remapped.
+- **Any controller, plug and play,** or keyboard and mouse. You can remap every button.
 - **An in-game settings menu,** a frame-rate counter and the original PS3 look on a key.
 - **Saves** in the port's folder, in the PS3's own format.
 
@@ -74,24 +70,24 @@ space and takes a few minutes. Your disc image and the patch file are only read,
 | **F3** | your picture vs the original PS3 look |
 | **Alt+Enter** | fullscreen |
 
-The game itself uses the controller's buttons; on the keyboard they are remappable in the launcher's
-**Controls** tab or in F2 → Controls. The mouse cursor is hidden while you play and comes back with the F2 menu.
+The game itself uses the controller's buttons. On the keyboard you can remap them in the launcher's **Controls**
+tab or in F2 → Controls. The mouse cursor is hidden while you play and comes back with the F2 menu.
 
 ## Linux
 
-`Kenzan-x86_64.AppImage` runs on any recent 64-bit distribution: it carries its own libraries and uses your
-system's graphics driver. Make it executable (`chmod +x`) and start it. The first start adds a shortcut to your
-applications menu.
+`DeadSouls-x86_64.AppImage` runs on any recent 64-bit distribution: it carries its own libraries and uses your
+system's graphics driver. Make it executable (`chmod +x`) and start it.
 
-Your settings, the installed game, saves and logs are in `~/.local/share/kenzan-port/`, and the shader cache in
-`~/.cache/kenzan-port/`. To uninstall, delete those two folders, the AppImage, and
-`~/.local/share/applications/kenzan-port.desktop`.
+Your settings, the installed game, saves and logs are in `~/.local/share/kenzan-port/`, and the shader cache is in
+`~/.cache/kenzan-port/`. (The port shares its engine, and for now these folder names, with the
+[Kenzan port](https://github.com/IvanBarbosaFilho/Yakuza-Kenzan-Recomp).)
 
 ## Windows
 
-`Kenzan Launcher.exe` and the `engine` folder next to it are the whole port; nothing is installed into Windows
-and no Visual C++ runtime is needed. Settings (`kenzan.ini`, `input.toml`), the installed game (`game\`), saves
-and logs (`work\`) live in the same folder: move or copy the folder and it still plays. To uninstall, delete it.
+`Dead Souls Launcher.exe` and the `engine` folder next to it are the whole port. Nothing is installed into
+Windows and no Visual C++ runtime is needed. Settings (`deadsouls.ini`, `input.toml`), the installed game
+(`game\`), saves and logs (`work\`) live in the same folder: move or copy the folder and it still plays. To
+uninstall, delete it.
 
 The programs are not code-signed, so Windows SmartScreen may warn the first time: **More info → Run anyway**.
 
@@ -99,44 +95,40 @@ The programs are not code-signed, so Windows SmartScreen may warn the first time
 
 **Where are my saves?**
 `work/gamedata/dev_hdd0/home/00000001/savedata` inside the port's data folder (Linux:
-`~/.local/share/kenzan-port/`, Windows: the port's folder). They are PS3 saves: you can copy them in and out.
+`~/.local/share/kenzan-port/`, Windows: the port's folder). They are PS3 saves, so you can copy them in and out.
 
 **Can I use saves from RPCS3?**
-Yes: copy the `BLJM60064…` folders from RPCS3's `dev_hdd0/home/00000001/savedata` into the folder above.
+Yes: copy the `BLUS30826…` folders from RPCS3's `dev_hdd0/home/00000001/savedata` into the folder above.
 
-**The game looks or runs wrong, or closes.**
-Please [open an issue](../../issues) with your PC's CPU and graphics card, what you were doing, and the log:
+**The game looks or runs wrong, freezes, or closes.**
+Please [open an issue](../../issues) with your PC's CPU and graphics card, what you were doing, and the log
 `work/logs/last_run_err.txt` (the launcher's **Log** tab shows it and opens its folder).
-
-**Does it work with the original Japanese text?**
-The launcher installs the English version only: the port is recompiled from the translated executable, and the
-install checks that it is that one.
 
 ## How it works
 
-- [ps3recomp](https://github.com/sp00nznet/ps3recomp) translates the game's PPU (PowerPC) code, its SPU programs,
-  its minigame modules and the PS3 firmware modules it needs into C/C++, which clang compiles into the game
-  module (`libInfamous2Game*.so` / `KenzanGame*.dll`, one per frame rate).
+- [ps3recomp](https://github.com/sp00nznet/ps3recomp) translates the game's PPU (PowerPC) code, its SPU programs
+  and the PS3 firmware modules it needs into C/C++, which clang compiles into the game module
+  (`libInfamous2Game_60.so` / `KenzanGame_60.dll`).
 - The engine stands in for the PS3 system (files, threads, audio, input, saves, system dialogs) and draws the PS3
-  graphics chip's commands with Vulkan at any internal resolution.
+  graphics chip's commands with Vulkan at any internal resolution. The game's busiest SPU jobs run as native
+  code, and its SPU job chain runs on the PC's own threads.
 - The launcher (Rust, egui) installs the game, keeps the settings and starts the engine.
 
 | Folder | What it is |
 |---|---|
-| [`engine/`](engine/) | The engine: the recompiler (`engine/tools/`) and the runtime (`engine/runtime/`, `engine/libs/`). It comes from [sp00nznet's ps3recomp](https://github.com/sp00nznet/ps3recomp) through the [inFAMOUS 2 port](https://github.com/SamiEnazi/infamous2-port)'s fork, with Kenzan's changes. MIT, [`engine/LICENSE`](engine/LICENSE). |
-| `port/` | The Kenzan side of the engine: the entry point, the game's configuration and its glue. |
+| [`engine/`](engine/) | The engine: the recompiler (`engine/tools/`) and the runtime (`engine/runtime/`, `engine/libs/`). It comes from [sp00nznet's ps3recomp](https://github.com/sp00nznet/ps3recomp) through the [inFAMOUS 2 port](https://github.com/SamiEnazi/infamous2-port)'s fork and the [Kenzan port](https://github.com/IvanBarbosaFilho/Yakuza-Kenzan-Recomp), with Dead Souls' changes. MIT, [`engine/LICENSE`](engine/LICENSE). |
+| `port/` | The engine's executable: the entry point, the game's configuration and its glue. |
 | `launcher/` | The launcher. |
-| `tools/` | The build (`tools/build.sh`), the module builder, and the tools that link and patch the minigame modules. |
+| `tools/` | The module builder and the release tools. |
 | `packaging/` | The Linux AppImage and the Windows folder (cross-built from Linux). |
 
 <details>
 <summary>Building from source</summary>
 
-The build needs your own decrypted `EBOOT.BIN`, the minigame modules and the PS3 firmware modules, which are not
-in this repository. On Linux (the commands assume NixOS; `shell.nix` lists the dependencies):
+The build needs your own decrypted `EBOOT.BIN` and the PS3 firmware modules, recompiled with the tools in
+`engine/tools/`. Neither the game's code nor the recompiled code is in this repository. On Linux:
 
 ```
-tools/build.sh                     # the engine and the 30 FPS game module
 bash packaging/linux/build_appimage.sh
 bash packaging/windows/build_windows.sh   # cross-builds the Windows folder (clang-cl + xwin)
 ```
@@ -144,12 +136,8 @@ bash packaging/windows/build_windows.sh   # cross-builds the Windows folder (cla
 
 ## Credits
 
-- **The English translation** (Like a Dragon: Kenzan! English Patch): **majDima** (hacking, tools),
-  **Arcodeaus** (editing, translation), **jurxd** (translation, textures), **PauseForTheCat** (translation,
-  tools), **TheEdgyNerd** (msg file identification); with thanks to Egomaniac, Kungfugloves, jole7777 and
-  chalk3422 (font atlas). The port would not be in English without them.
-- **Pakundo**: the RPCS3 patches *Framerate - Core: 60 FPS / 120 FPS* and *Framerate - Minigames* for this game,
-  which the port applies to the game's code before recompiling it.
+- **FlexBy**: the RPCS3 60 FPS patch for this game, which the port applies to the game's code before recompiling
+  it.
 - **[ps3recomp](https://github.com/sp00nznet/ps3recomp)** by Ned Heller / sp00nznet and its contributors: the
   recompiler and runtime this port is built on (MIT).
 - **[inFAMOUS 2 native PC port](https://github.com/SamiEnazi/infamous2-port)** by SamiEnazi and its
@@ -168,6 +156,6 @@ bash packaging/windows/build_windows.sh   # cross-builds the Windows folder (cla
 ## Legal
 
 This is a fan project for people who own the game. It is not affiliated with or endorsed by SEGA or Sony
-Interactive Entertainment. *Ryu ga Gotoku* / *Like a Dragon* is a trademark of SEGA.
+Interactive Entertainment. *Yakuza* / *Ryu ga Gotoku* / *Like a Dragon* is a trademark of SEGA.
 
 This repository contains no game data, firmware or keys. Do not share the game's files or your installed copy.
