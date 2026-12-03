@@ -67,6 +67,11 @@ pub fn port(lay: &crate::layout::Layout, fps: &str) -> Status {
 
 /// The language the game will be played in, and whether it can be.
 pub fn language(lay: &crate::layout::Layout) -> Status {
+    // (Dead Souls) the US disc is in English: nothing to install or switch
+    let _ = lay;
+    if true {
+        return Status { ok: true, text: "English".into() };
+    }
     use crate::lang::*;
     match get(&lay.data) {
         Lang::En if english_ready(&lay.data) => Status { ok: true, text: "English (fan translation)".into() },

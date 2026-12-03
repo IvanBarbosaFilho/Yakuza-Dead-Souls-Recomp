@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Builds the Windows release folder from Linux (cross-compiled, nothing runs on Windows here):
-#   Kenzan Launcher.exe               the launcher (Rust, x86_64-pc-windows-msvc)
+#   Dead Souls Launcher.exe           the launcher (Rust, x86_64-pc-windows-msvc)
 #   engine/KenzanRecomp.exe, SDL2.dll the engine (clang-cl + lld-link, static C runtime)
-#   engine/KenzanGame{,_60,_120}.dll  the game modules (tools/build_module.py --host windows)
-#   engine/EBOOT_{60,120}.elf         the frame-rate patched executables
+#   engine/KenzanGame_60.dll          the 60 FPS game module (tools/build_module.py --host windows)
+#   engine/EBOOT_60.elf               the frame-rate patched executable
+#   engine/defaults.env               run.sh's settings (the packaged game runs as ./run.sh does)
+#   engine/nchain_shapes.txt          the verified SPU job shapes
 #   engine/7z.exe, 7z.dll             7-Zip, for the launcher's install
 # The toolchain lives in $WIN (default work/win): xwin's MSVC CRT + Windows SDK
 # (xwin/splat), toolchain-clangcl.cmake, shell.nix, SDL2 (sdl2/, sdl2-inc/), glslang built /MT
@@ -13,7 +15,7 @@ set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 WIN=${WIN:-$D/work/win}
 X=$WIN/xwin/splat
-OUT=${OUT:-$WIN/Kenzan-Windows}
+OUT=${OUT:-$WIN/DeadSouls-Windows}
 steps=${*:-engine launcher modules package}
 has() { [[ " $steps " == *" $1 "* ]]; }
 
@@ -45,12 +47,12 @@ if has launcher; then
 fi
 
 if has modules; then
-  echo "== game modules (30, 60, 120)"
+  echo "== game module (60)"
   mkdir -p "$WIN/llvm/bin"
   nix-shell "$WIN/shell.nix" --run "ln -sfn \$(command -v clang-cl) '$WIN/llvm/bin/clang-cl'; ln -sfn \$(command -v lld-link) '$WIN/llvm/bin/lld-link'
     cd '$D'
-    for f in 30 60 120; do
-      p=work/port\$f; [ \$f = 30 ] && p=port
+    for f in 60; do
+      p=work/port\$f
       nice -n 19 python3 -I tools/build_module.py --port \$p --engine engine --out '$WIN/module'\$f --dll-dir '$WIN/m'\$f \
         --llvm '$WIN/llvm' --host windows --jobs '${JOBS:-12}' > '$WIN/mod'\$f.log 2>&1 || { echo \"module \$f FAILED\"; tail -5 '$WIN/mod'\$f.log; exit 1; }
       tail -1 '$WIN/mod'\$f.log
@@ -60,12 +62,18 @@ fi
 if has package; then
   echo "== package -> $OUT"
   rm -rf "$OUT"; mkdir -p "$OUT/engine" "$OUT/licenses"
-  cp "$WIN/launcher-target/x86_64-pc-windows-msvc/release/kenzan-launcher.exe" "$OUT/Kenzan Launcher.exe"
+  cp "$WIN/launcher-target/x86_64-pc-windows-msvc/release/deadsouls-launcher.exe" "$OUT/Dead Souls Launcher.exe"
   cp "$WIN/build-engine/KenzanRecomp.exe" "$WIN/sdl2/SDL2-2.32.10/lib/x64/SDL2.dll" "$OUT/engine/"
-  cp "$WIN/m30/Infamous2Game.dll" "$OUT/engine/KenzanGame.dll"
   cp "$WIN/m60/Infamous2Game.dll" "$OUT/engine/KenzanGame_60.dll"
-  cp "$WIN/m120/Infamous2Game.dll" "$OUT/engine/KenzanGame_120.dll"
-  cp "$D/work/EBOOT_60.elf" "$D/work/EBOOT_120.elf" "$OUT/engine/"
+  cp "$D/work/EBOOT_60.elf" "$OUT/engine/"
+  T=$(mktemp -d)
+  env -i HOME="$T" PATH="$PATH" KZ_PRINT_ENV=1 bash "$D/run.sh" 2>/dev/null \
+    | grep -E '^(PS3|DS_|KZ_|GCM_|RSX_|PXN_|SPU_|ENG_)' | grep -v '=/' | grep -vE '^(KZ_PRINT_ENV|PS3_FTRACE|PS3_JOBREC)' | sort > "$OUT/engine/defaults.env"
+  rm -rf "$T"
+  echo "   defaults.env: $(wc -l < "$OUT/engine/defaults.env") settings"
+  [ -f "$D/work/nchain_shapes.txt" ] && cp "$D/work/nchain_shapes.txt" "$OUT/engine/"
+  # shaders translated before release (tools/make_shader_seed.py; engine PS3RECOMP_VK_SHADER_SEED)
+  [ -f "$D/work/shader_seed/seed.lst" ] && cp -r "$D/work/shader_seed" "$OUT/engine/shader_seed"
   cp "$WIN/7zip/7z.exe" "$WIN/7zip/7z.dll" "$OUT/engine/"
   cp "$WIN/7zip/License.txt" "$OUT/licenses/7-Zip-License.txt"
   cp "$WIN/sdl2/SDL2-2.32.10/LICENSE.txt" "$OUT/licenses/SDL2-License.txt"

@@ -222,6 +222,9 @@ extern "C" volatile int ps3_tb_scale_pct;
 extern "C" __attribute__((weak)) volatile int ps3_tb_scale_pct;
 #endif
 
+#if defined(_WIN32) && !defined(CLOCK_THREAD_CPUTIME_ID)
+#define CLOCK_THREAD_CPUTIME_ID CLOCK_MONOTONIC   /* the present's CPU-time diagnostic: wall time on Windows */
+#endif
 static void present_guest_frame(void)
 {
     infamous2_gclock_frame();

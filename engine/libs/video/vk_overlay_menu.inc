@@ -367,7 +367,7 @@ static std::vector<std::string> vs(std::initializer_list<const char*> l) { std::
 static std::vector<std::string> vs(const char* const* a, int n) { std::vector<std::string> v; for (int i = 0; i < n; i++) v.push_back(a[i]); return v; }
 
 /* (Kenzan) kenzan.ini's fps= line (KZ_INI): read the saved choice, write a new one in place */
-static int kz_ini_fps(int fallback)
+__attribute__((unused)) static int kz_ini_fps(int fallback)
 {
     const char* p = getenv("KZ_INI"); if (!p || !*p) return fallback;
     FILE* f = fopen(p, "r"); if (!f) return fallback;
@@ -375,7 +375,7 @@ static int kz_ini_fps(int fallback)
     while (fgets(l, sizeof l, f)) if (!strncmp(l, "fps=", 4)) { const int v = atoi(l + 4); r = v == 30 ? 0 : v == 120 ? 2 : 1; }
     fclose(f); return r;
 }
-static void kz_ini_set_fps(const char* v)
+__attribute__((unused)) static void kz_ini_set_fps(const char* v)
 {
     const char* p = getenv("KZ_INI"); if (!p || !*p) return;
     std::string text, line; bool done = false;
@@ -389,15 +389,7 @@ static void kz_ini_set_fps(const char* v)
 
 static void page_display(Rows& R)
 {
-    /* (Kenzan) the game's frame rate is a separate build of its code (the 60/120 FPS patches): the
-     * choice goes to kenzan.ini (KZ_INI, written by the launcher and read by run.sh) and applies
-     * the next time the game starts. A frame cap below the running mode would slow the game down. */
-    { static const char* const kFps[] = { "30", "60", "120" };
-      const char* run = getenv("KZ_FPS"); const int now = run && !strcmp(run, "120") ? 2 : run && !strcmp(run, "30") ? 0 : 1;
-      static int sel = -1; if (sel < 0) sel = kz_ini_fps(now);
-      MRow& r = mrow_choice(R, "fps", "Frame rate", vs(kFps, 3), sel, [](int i) { sel = i; kz_ini_set_fps(kFps[i]); });
-      r.d("30 is the original game, 60 the recommended one, 120 needs a strong PC (crowds slow down).").c(0);
-      r.st(sel == now ? sfmt("Running at %s FPS now.", kFps[now]) : sfmt("Running at %s FPS now; %s FPS from the next start.", kFps[now], kFps[sel])); }
+    /* (Dead Souls) no frame-rate row: the release ships the 60 FPS build only (Kenzan's 30/60/120 choice removed) */
     mrow_choice(R, "present", "Present mode", vs({ "Vsync", "Mailbox", "Immediate" }), s_ui.present,
                 [](int i) { s_ui.present = i; apply_setting(V_PRESENT, kPresent[i]); })
         .d("Mailbox: low input lag, no tearing. Immediate may tear.").c(0).live(V_PRESENT);

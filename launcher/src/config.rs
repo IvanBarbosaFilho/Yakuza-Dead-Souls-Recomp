@@ -41,8 +41,7 @@ pub const SHADOW_MODES: &[Choice] = &[
     Choice { value: "2", label: "High (2x map)" },
 ];
 pub const FPS_MODES: &[Choice] = &[
-    Choice { value: "30", label: "30 FPS (original)" },
-    Choice { value: "60", label: "60 FPS (recommended)" },
+    Choice { value: "60", label: "60 FPS" },   // (beta) the only mode the release ships and was tested
 ];
 pub const RUMBLE_MODES: &[Choice] = &[
     Choice { value: "0", label: "Off" },
@@ -190,7 +189,27 @@ impl Settings {
             self.resolution, self.display_mode, self.present, self.aa, self.msaa, self.shadows,
             self.sharpen, self.aniso, self.fps, self.rumble, self.input_mode
         );
-        fs::write(ini_path(root), text)
+        fs::write(ini_path(root), text)?;
+        // the game's own settings file (what its F2 menu writes): the launcher's choices go there too, so the
+        // game and the launcher share one place and the last change wins (2026-12-02: the launcher's
+        // environment used to override every F2 change at the next start)
+        let _ = update_game_ini(&self.game_keys());
+        Ok(())
+    }
+
+    /// The graphics settings as the game's own keys (its settings.ini / environment names).
+    fn game_keys(&self) -> Vec<(String, String)> {
+        let mut e: Vec<(String, String)> = vec![
+            ("PS3RECOMP_RENDER_SCALE".into(), self.resolution.clone()),
+            ("PS3RECOMP_VK_PRESENT".into(), self.present.clone()),
+            ("PS3RECOMP_AA".into(), self.aa.clone()),
+            ("PS3RECOMP_SHADOW_RES".into(), self.shadows.clone()),
+            ("PS3RECOMP_SHARPEN".into(), format!("{:.2}", self.sharpen)),
+            ("PS3RECOMP_ANISO".into(), self.aniso.clone()),
+            ("PS3RECOMP_MSAA".into(), self.msaa.clone()),
+        ];
+        e.push(("PS3RECOMP_VK_FULLSCREEN".into(), if self.display_mode == "fullscreen" { "1" } else { "0" }.into()));
+        e
     }
 
     /// The environment the game reads (run.sh keeps its own default for anything not set here).
@@ -214,8 +233,57 @@ impl Settings {
         if self.display_mode == "fullscreen" {
             e.push(("PS3RECOMP_VK_FULLSCREEN".into(), "1".into()));
         }
+        // a setting the game's settings.ini holds is the game's to read: an environment variable would win over
+        // it and undo what the player chose in the in-game menu
+        let held = game_ini_keys();
+        e.retain(|(k, _)| !held.contains(k));
         e
     }
+}
+
+/// The game's settings file: $XDG_CONFIG_HOME/kenzan-port/settings.ini (the engine's in-game menu writes it).
+pub fn game_ini_path() -> PathBuf {
+    // Windows: %APPDATA% only, as the engine (vk_overlay.cpp); elsewhere XDG_CONFIG_HOME, then ~/.config
+    #[cfg(windows)]
+    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("kenzan-port").join("settings.ini")
+}
+
+pub fn game_ini_keys() -> Vec<String> {
+    fs::read_to_string(game_ini_path()).map(|t| {
+        t.lines().filter_map(|l| {
+            let l = l.trim();
+            if l.is_empty() || l.starts_with('#') { return None; }
+            l.split_once('=').map(|(k, _)| k.trim().to_string())
+        }).collect()
+    }).unwrap_or_default()
+}
+
+/// Set these keys in the game's settings file, keeping every other line as it is.
+fn update_game_ini(kv: &[(String, String)]) -> std::io::Result<()> {
+    let path = game_ini_path();
+    let old = fs::read_to_string(&path).unwrap_or_default();
+    let mut done = vec![false; kv.len()];
+    let mut out = String::new();
+    for line in old.lines() {
+        let key = line.split_once('=').map(|(k, _)| k.trim()).unwrap_or("");
+        if let Some(i) = kv.iter().position(|(k, _)| k == key) {
+            out.push_str(&format!("{}={}\n", kv[i].0, kv[i].1));
+            done[i] = true;
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    for (i, (k, v)) in kv.iter().enumerate() {
+        if !done[i] { out.push_str(&format!("{}={}\n", k, v)); }
+    }
+    if let Some(dir) = path.parent() { let _ = fs::create_dir_all(dir); }
+    fs::write(path, out)
 }
 
 pub fn label_of(list: &[Choice], value: &str) -> &'static str {

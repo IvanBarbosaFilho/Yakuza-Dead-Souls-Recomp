@@ -300,7 +300,7 @@ pub(crate) fn save_log(root: &Path, p: &Shared, err: Option<&String>) {
     let dir = root.join("work").join("logs");
     let _ = fs::create_dir_all(&dir);
     if let Ok(g) = p.lock() {
-        let mut t = format!("Kenzan launcher v{}\n", env!("CARGO_PKG_VERSION"));
+        let mut t = format!("Dead Souls launcher v{}\n", env!("CARGO_PKG_VERSION"));
         for l in &g.log {
             t.push_str(l);
             t.push('\n');
@@ -483,22 +483,18 @@ fn install(root: &Path, disc: &Path, patch: Option<&Path>, p: &Shared) -> Result
     }
     let usrdir = stage.join("PS3_GAME/USRDIR");
     if !usrdir.join("EBOOT.BIN").is_file() {
-        return Err("PS3_GAME/USRDIR/EBOOT.BIN is not in the ISO: is this really Ryu ga Gotoku Kenzan!?".into());
+        return Err("PS3_GAME/USRDIR/EBOOT.BIN is not in the ISO: is this really Yakuza: Dead Souls?".into());
     }
     let sfo = fs::read(stage.join("PS3_GAME/PARAM.SFO")).unwrap_or_default();
-    if !sfo.windows(9).any(|w| w == b"BLJM60064") {
-        return Err("the disc's PARAM.SFO is not from BLJM60064 (Ryu ga Gotoku Kenzan!)".into());
+    if !sfo.windows(9).any(|w| w == b"BLUS30826") {
+        return Err("the disc's PARAM.SFO is not from BLUS30826 (Yakuza: Dead Souls, US). Other versions \
+                    (Europe, Japan, PSN) are not supported yet".into());
     }
-    if usrdir.join("EBOOT RPCS3.BIN").exists() {
-        return Err("this copy already has the translation in it: install from the original, untouched ISO".into());
-    }
-    note(p, "Disc: BLJM60064".into());
+    note(p, "Disc: BLUS30826".into());
 
     // 2. the translation, beside the game
     if let Some(patch) = patch {
         make_translation(patch, &patch_tmp, &tr_stage, p)?;
-    } else {
-        note(p, "No translation: the Japanese original.".into());
     }
 
     // 3. into place
@@ -510,7 +506,7 @@ fn install(root: &Path, disc: &Path, patch: Option<&Path>, p: &Shared) -> Result
         move_aside(&root.join("translation"), p)?;
         fs::rename(&tr_stage, root.join("translation")).map_err(|e| e.to_string())?;
     }
-    let _ = crate::lang::set(root, if patch.is_some() { crate::lang::Lang::En } else { crate::lang::Lang::Jp });
+    let _ = crate::lang::set(root, crate::lang::Lang::En);   // (Dead Souls) the US disc is English
     if patch_tmp.exists() {
         let _ = fs::remove_dir_all(&patch_tmp);
     }
@@ -521,6 +517,26 @@ fn install(root: &Path, disc: &Path, patch: Option<&Path>, p: &Shared) -> Result
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    /// (Dead Souls) KZ_TEST_DISC=<the ISO or folder> KZ_TEST_DIR=<scratch>: the Install button's whole
+    /// path (7-Zip, checks, into place), then the launcher's file check against game_files.txt.
+    #[test]
+    fn install_and_verify_disc() {
+        let (Ok(disc), Ok(t)) = (std::env::var("KZ_TEST_DISC"), std::env::var("KZ_TEST_DIR")) else { return };
+        let root = PathBuf::from(t).join("install-test");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let p: Shared = Arc::new(Mutex::new(Default::default()));
+        let r = install(&root, Path::new(&disc), None, &p);
+        for l in p.lock().unwrap().log.iter() { println!("install: {l}"); }
+        r.expect("install");
+        assert!(crate::checks::game(&root).ok, "{}", crate::checks::game(&root).text);
+        let v: Shared = Arc::new(Mutex::new(Default::default()));
+        crate::verify::run(root.clone(), v.clone());
+        let g = v.lock().unwrap();
+        for l in g.log.iter() { println!("verify: {l}"); }
+        assert!(g.error.is_none(), "verify: {:?}", g.error);
+    }
 
     /// KZ_TEST_PATCH=<the translation folder> KZ_TEST_DIR=<scratch, same drive>: the translation
     /// as its "Extra Steps (RPCS3 Only)" leave it (EBOOT.BIN -> "EBOOT PS3.BIN", "EBOOT RPCS3.BIN"

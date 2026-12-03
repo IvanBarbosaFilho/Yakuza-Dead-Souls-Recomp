@@ -179,48 +179,51 @@ impl Layout {
         cmd.arg("--library-path").arg(libpath).arg(&self.exe).arg(&eboot);
         cmd.current_dir(w).stdout(Stdio::from(out)).stderr(Stdio::from(err));
         let p = |x: &Path| x.display().to_string();
+        // (Dead Souls, 2026-12-02) paths and identity only: every behaviour setting comes from defaults.env,
+        // generated from run.sh at packaging time (packaging/linux/build_appimage.sh, packaging/windows/
+        // build_windows.sh), so the packaged game runs exactly as ./run.sh does. The verified job shapes ship
+        // beside it and are copied to the player's folder once (the native job runner starts at once with them).
+        let shapes = w.join("nchain_shapes.txt");
+        if !shapes.exists() {
+            let _ = fs::copy(self.modules.join("nchain_shapes.txt"), &shapes);
+        }
         let fixed: Vec<(&str, String)> = vec![
             ("PS3_VFS_ROOT", p(&self.game())),
             ("PS3_GAME_MODULE", p(&module)),
-            ("PS3_TITLE", "Ryu ga Gotoku Kenzan!".into()),
             ("PS3_HDD0_ROOT", p(&w.join("hdd0"))),
             ("PS3_HDD1_ROOT", p(&w.join("hdd1"))),
             ("PS3_DEV_FLASH", p(&w.join("no_flash"))),
-            ("PS3_NP_STRICT_OFFLINE", "1".into()),
-            ("GCM_SEMA_ACQUIRE", "1".into()),
-            ("GCM_SEMA_ACQUIRE_MS", "50".into()),
-            ("PS3_RUMBLE", "0".into()),
-            ("GCM_NO_TITLE_RECYCLE", "1".into()),
-            ("KZ_FLIPSEMA", "1".into()),
-            ("KZ_VSYNC", "1".into()),
-            ("PS3RECOMP_VP_PRECISE", "1".into()),
             ("PS3_TOGGLE_FILE", p(&w.join("toggles.txt"))),
-            ("PS3_NATIVE_JOBS", "0".into()),
-            ("PS3_NATIVE_CULL", "0".into()),
-            ("PS3_NATIVE_ANIM", "0".into()),
-            ("KZ_FLIPMARK", "1".into()),
-            // the watch thread also expires stale reservation marks (the festival's 47 -> 57 fps)
             ("KZ_WATCHR_TRIGGER", p(&w.join("kzwatchr_now"))),
+            ("DS_NATIVE_CHAIN_SHAPES_FILE", p(&shapes)),
             ("PS3RECOMP_VK_WINDOW", "1".into()),
-            ("PS3RECOMP_VK_GUEST_PROGRAMS", "1".into()),
             ("PS3RECOMP_SPIRV_CACHE", p(&cache)),
             ("PS3_VERBOSE", "0".into()),
-            ("KZ_INI", p(&self.data.join("kenzan.ini"))),
+            ("KZ_INI", p(&self.data.join("deadsouls.ini"))),
             ("PS3_INPUT_MAP", p(&self.input_file())),
             ("KZ_FPS", fps.to_string()),
             ("PS3_LOOSE_MODS_DIR", p(&self.mods())),
             // the in-game menu's About / Update / Display pages (engine vk_overlay_menu.inc)
-            ("PS3_PORT_NAME", "Ryu ga Gotoku Kenzan! PC port".into()),
+            ("PS3_PORT_NAME", "Yakuza: Dead Souls PC port".into()),
             ("PS3_PORT_BY", "by IvanBarbosaFilho".into()),
-            ("PS3_PORT_URL", "https://github.com/IvanBarbosaFilho/Yakuza-Kenzan-Recomp".into()),
+            ("PS3_PORT_URL", "https://github.com/IvanBarbosaFilho/Yakuza-Dead-Souls-Recomp".into()),
             ("PS3_PORT_VERSION", format!("v{}", env!("CARGO_PKG_VERSION"))),
             ("PS3_UPDATE_BY", "launcher".into()),
-            ("PS3_ASPECT_UNSUPPORTED", "1".into()),
-            // shaders translated before release (engine vk_sc_seed_import): made by
-            // tools/make_shader_seed.py, shipped beside the game modules
             ("PS3RECOMP_VK_SHADER_SEED", p(&self.modules.join("shader_seed"))),
         ];
         let _ = fs::create_dir_all(self.mods());
+        // run.sh's settings (KEY=VALUE lines), then the paths above over them
+        // (a key the player set in the in-game menu stays the menu's: settings.ini, read by the engine)
+        let menu_keys = crate::config::game_ini_keys();
+        if let Ok(text) = fs::read_to_string(self.modules.join("defaults.env")) {
+            for line in text.lines() {
+                if let Some((k, v)) = line.split_once('=') {
+                    if !k.is_empty() && !k.starts_with('#') && !menu_keys.iter().any(|m| m == k.trim()) {
+                        cmd.env(k.trim(), v);
+                    }
+                }
+            }
+        }
         for (k, v) in fixed {
             cmd.env(k, v);
         }

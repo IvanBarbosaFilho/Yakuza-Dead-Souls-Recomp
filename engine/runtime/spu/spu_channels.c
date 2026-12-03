@@ -29,6 +29,11 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef _WIN32
+#define ds_strtok_r strtok_s
+#else
+#define ds_strtok_r strtok_r
+#endif
 #include "../../include/ps3emu/ps3_settings.h"   /* (edgevp) the menu's live switch */
 #include <setjmp.h>
 #ifndef _WIN32
@@ -88,7 +93,7 @@ void (*g_spu_line_commit_hook)(uint32_t line) = 0;
 /* SPU_LS_WATCH=0x1BE80[,0x927D80...]: watch up to 4 16-byte LS lines (reads
  * and writes) in every SPU image. See spu_ls_watch_hit2 for the fast path. */
 #define SPU_WATCH_MAX 4
-int g_spu_ls_watch_n = -1;
+PS3_MV_DEF(int, g_spu_ls_watch_n, , = -1)
 static unsigned s_spu_ls_watch[SPU_WATCH_MAX];
 /* SPU_LS_WATCH_PC=<lo>:<hi> filter (see spu_ls_watch_slow). */
 static int      s_watch_pc_on;
@@ -373,15 +378,16 @@ PS3_MV_DEF(uint32_t, g_spu_put_rsx_hi, , = 0)
 PS3_MV_DEF(int, g_spu_put_rsx_exact, , = 0)
 /* (edgevp) spu_dma.h spu_edge_viewport_scale: Edge Geometry's viewport copies
  * scaled to the render targets; set by the video backend once it knows them. */
-int g_spu_edge_vp_on = 0;
-float g_spu_edge_vp_sx = 1.0f, g_spu_edge_vp_sy = 1.0f;
+PS3_MV_DEF(int, g_spu_edge_vp_on, , = 0)
+PS3_MV_DEF(float, g_spu_edge_vp_sx, , = 1.0f)
+PS3_MV_DEF(float, g_spu_edge_vp_sy, , = 1.0f)
 static int s_edge_vp_env = -1;                            /* PS3RECOMP_EDGE_VP: 1 unless "0" */
 static float s_edge_vp_bx = 1.0f, s_edge_vp_by = 1.0f;    /* the backend's raster scale */
 /* [shadow] spu_dma.h g_spu_edge_shadow_k: the shadow map's scale (side 0 = off) */
-int g_spu_edge_vp_screen = 0;
-float g_spu_edge_shadow_k = 1.0f;
-uint32_t g_spu_edge_shadow_side = 0;
-uint32_t g_spu_edge_shadow_hits = 0;
+PS3_MV_DEF(int, g_spu_edge_vp_screen, , = 0)
+PS3_MV_DEF(float, g_spu_edge_shadow_k, , = 1.0f)
+PS3_MV_DEF(uint32_t, g_spu_edge_shadow_side, , = 0)
+PS3_MV_DEF(uint32_t, g_spu_edge_shadow_hits, , = 0)
 static float s_edge_sh_k = 1.0f;
 static uint32_t s_edge_sh_side = 0;
 static void spu_edge_vp_update(void)
@@ -3621,7 +3627,11 @@ static void ds_spu_diff(const char* image, unsigned addr, spu_context* ctx)
     t_in = 1;
     spu_context* c[2];
     for (int k = 0; k < 2; k++) {
+#ifdef _WIN32
+        c[k] = (spu_context*)_aligned_malloc((sizeof(spu_context) + 63) & ~(size_t)63, 64);
+#else
         c[k] = (spu_context*)aligned_alloc(64, (sizeof(spu_context) + 63) & ~(size_t)63);
+#endif
         memcpy(c[k], ctx, sizeof(spu_context));
         c[k]->ls = c[k]->ls_store;
         if (k) c[k]->image_id = 250;   /* the variant's own chunks when the drain dispatches */
@@ -3651,7 +3661,11 @@ static void ds_spu_diff(const char* image, unsigned addr, spu_context* ctx)
                     bad == 0 ? "local store at" : bad == 1 ? "register" : "pc", bad == 0 ? "LS" : bad == 1 ? "r" : "",
                     at, ctx->gpr[0]._u32[0] & SPU_LS_MASK);
     }
+#ifdef _WIN32
+    _aligned_free(c[0]); _aligned_free(c[1]);
+#else
     free(c[0]); free(c[1]);
+#endif
     t_in = 0;
     const unsigned long long now = spu_host_ns();
     if (!t0) t0 = now;
@@ -3685,7 +3699,7 @@ int spu_probe_kill(const char* image, unsigned addr, spu_context* ctx)
             int k = 0; const char* e = getenv("DS_SPU_KILL");
             char buf[1024]; snprintf(buf, sizeof buf, "%s", e ? e : "");
             char* sv = NULL;
-            for (char* t = strtok_r(buf, ",", &sv); t && k < KMAX; t = strtok_r(NULL, ",", &sv)) {
+            for (char* t = ds_strtok_r(buf, ",", &sv); t && k < KMAX; t = ds_strtok_r(NULL, ",", &sv)) {
                 char* c = strrchr(t, ':'); if (!c) continue; *c = 0;
                 snprintf(img[k], sizeof img[k], "%s", t); at[k] = (unsigned)strtoul(c + 1, NULL, 16); k++;
             }

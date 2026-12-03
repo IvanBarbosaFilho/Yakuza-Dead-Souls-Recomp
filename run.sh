@@ -4,6 +4,17 @@
 # Logs: work/logs/last_run_{out,err}.txt. Extra env vars pass through.
 set -u
 D=$(cd "$(dirname "$0")" && pwd)
+# (2026-12-02) the in-game menu's settings (F2: $XDG_CONFIG_HOME/kenzan-port/settings.ini) are the base: a key
+# set there becomes this run's value unless the environment already sets it -- the defaults below
+# (${VAR:-default}) used to win over the menu (RENDER_SCALE stayed 1080p whatever the player chose).
+_ini=${XDG_CONFIG_HOME:-$HOME/.config}/kenzan-port/settings.ini
+if [ -f "$_ini" ]; then
+  while IFS='=' read -r _k _v; do
+    case "$_k" in ''|'#'*|*[!A-Za-z0-9_]*) continue ;; esac
+    [ -z "${!_k+x}" ] && { export "$_k=$_v"; _ini_keys="${_ini_keys:-} $_k"; }
+  done < "$_ini"
+fi
+unset _ini _k _v
 W=$D/work
 BIN=${KZ_EXE:-$W/build/KenzanRecomp}
 # KZ_ASAN=1: the AddressSanitizer engine (work/build-asan), to catch the boot-time heap corruption
@@ -163,6 +174,10 @@ export DS_CMDBLOCK_OFF_FILE=${DS_CMDBLOCK_OFF_FILE-$W/cmdblock_off}
 export PS3_SPU_COH_SPLIT_FILE=${PS3_SPU_COH_SPLIT_FILE-$W/cohsplit_on} PS3_SPU_SPLIT_CHECK_FILE=${PS3_SPU_SPLIT_CHECK_FILE-$W/splitcheck_on}
 # (2026-11-30) live A/B of the GETLLAR park watch (spu_coherency.c): touch work/parkwatch_off = off, rm = on
 export PS3_SPU_PARK_WATCH_OFF=${PS3_SPU_PARK_WATCH_OFF-$W/parkwatch_off}   # (2026-11-30) the file is present by default: OFF (heavy map A/B: +2..6 fps for +1 core)
+# (2026-12-03) the same as a plain setting, for the packaged game (defaults.env drops paths): with the file
+# there the watch is off, the configuration every long session ran with; the bundles had it ON and the SPURS
+# kernels slept through a job post on the player's Windows (main thread waiting on an SPU job, 5 kernels parked)
+[ -f "$PS3_SPU_PARK_WATCH_OFF" ] && export PS3_SPU_PARK_WATCH=${PS3_SPU_PARK_WATCH:-0}
 # (2026-11-30) dsja job capture for a play session: with work/jobrec_armed present (and not a test run) the
 # recorder is ARMED but off; touch work/jobrec_go to record ~6 s of dsja jobs (a few seconds of slowdown),
 # into work/jobrec_play/<time>. Off again by itself; the game is unchanged otherwise.
@@ -171,6 +186,12 @@ if [ -f "$W/jobrec_armed" ] && [ -z "${KZ_TIMEOUT:-}" ] && [ -z "${PS3_JOBREC:-}
   export PS3_JOBREC_MAX=${PS3_JOBREC_MAX:-4000} PS3_JOBREC_TRIGGER=$W/jobrec_go; rm -f "$W/jobrec_go"; mkdir -p "$W/jobrec_play"
 fi
 [ -n "${KZ_TIMEOUT:-}" ] && export PS3_STDIO_UNBUFFERED=${PS3_STDIO_UNBUFFERED:-1}
+# the menu's own keys go back to the game as its settings.ini (the same values): left in the environment, the
+# in-game menu would mark every one of them "set by the environment"
+for _k in ${_ini_keys:-}; do unset "$_k"; done; unset _k _ini_keys
+# KZ_PRINT_ENV=1: print this run's settings (every exported variable) and stop -- the packaging turns them into
+# the bundle's defaults.env, so the packaged game runs exactly as ./run.sh does
+if [ -n "${KZ_PRINT_ENV:-}" ]; then env; exit 0; fi
 run() { if [ -n "${KZ_TIMEOUT:-}" ]; then timeout -s KILL "$KZ_TIMEOUT" "$BIN" "$EBOOT"; else "$BIN" "$EBOOT"; fi; }
 cd "$W"
 # Test runs (KZ_TIMEOUT) log to last_test_*: a player session may be open and writing last_run_*.

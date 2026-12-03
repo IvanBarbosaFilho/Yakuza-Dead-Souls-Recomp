@@ -17,17 +17,17 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-const API: &str = "https://api.github.com/repos/IvanBarbosaFilho/Yakuza-Kenzan-Recomp/releases/latest";
-pub const RELEASES: &str = "https://github.com/IvanBarbosaFilho/Yakuza-Kenzan-Recomp/releases";
+const API: &str = "https://api.github.com/repos/IvanBarbosaFilho/Yakuza-Dead-Souls-Recomp/releases/latest";
+pub const RELEASES: &str = "https://github.com/IvanBarbosaFilho/Yakuza-Dead-Souls-Recomp/releases";
 
 /// The release file of this system and edition: the Japanese edition (it has the Japanese
 /// original's files, lang.rs) updates to the Japanese edition, the normal one to the normal one.
 pub fn asset(japanese: bool) -> &'static str {
     match (cfg!(windows), japanese) {
-        (true, false) => "Kenzan-Windows.zip",
-        (true, true) => "Kenzan-Windows-Japanese.zip",
-        (false, false) => "Kenzan-x86_64.AppImage",
-        (false, true) => "Kenzan-Japanese-x86_64.AppImage",
+        (true, false) => "DeadSouls-Windows.zip",
+        (true, true) => "DeadSouls-Windows.zip",
+        (false, false) => "DeadSouls-x86_64.AppImage",
+        (false, true) => "DeadSouls-x86_64.AppImage",
     }
 }
 
@@ -312,7 +312,7 @@ mod tests {
         std::env::set_var("KZ_UPDATE_NO_START", "1");
         let t = std::env::temp_dir().join(format!("kz-upd-{}", std::process::id()));
         std::fs::create_dir_all(&t).unwrap();
-        let app = t.join("Kenzan-x86_64.AppImage");
+        let app = t.join("DeadSouls-x86_64.AppImage");
         std::fs::write(&app, b"old").unwrap();
         std::env::set_var("APPIMAGE", &app);
         let r = check(false).unwrap().expect("a newer release");

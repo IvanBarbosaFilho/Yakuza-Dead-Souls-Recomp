@@ -566,7 +566,7 @@ void rsx_lim_frame(void)
  * creating one (the atlas redraw when the backend has no object to spare). */
 static u32 s_upload_into;
 
-typedef struct { u64 key; u32 handle; u8 fixed; u32 fbf; } eng_pipeline;   /* fbf: s_fbf.applied */
+typedef struct { u64 key; u32 handle; u8 fixed; u32 fbf; u32 last_frame; } eng_pipeline;   /* fbf: s_fbf.applied; last_frame: (Dead Souls) LRU eviction */
 
 /* base: VERTEX_DATA_BASE_INDEX when an index packet arrived (sink_draw_index;
  * 0 for an array packet, which the base index does not apply to). */
@@ -4320,12 +4320,49 @@ static u64 ds_pk_ns[3], ds_pk_scanned;
 static int eng_ds_enabled(void);
 static u64 eng_ds_now(void);
 
+/* (Dead Souls, 2026-12-02) the table filled after ~1-1.5 h in crowded areas (new pipelines nearly every second,
+ * mostly a known shader pair with other render state) and every draw needing a new one was dropped: the
+ * screen went black object by object. Full now evicts the least recently used quarter -- never one used in
+ * the last PS3RECOMP_ENG_PIPE_KEEP_FRAMES frames (default 600, ~10 s) -- releasing each through the backend
+ * (which finishes the batch and the frame in flight that could still bind it), compacts the table and has
+ * the key index rebuilt. An evicted pipeline that comes back is simply built again. */
+static u32 s_pidx_n;
+#define ENG_PIDX_SIZE (ENG_MAX_PIPELINES * 2u)
+static u32 s_pidx[ENG_PIDX_SIZE];
+static void eng_pipelines_evict(void)
+{
+    static int keep = -1;
+    if (keep < 0) { const char* e = getenv("PS3RECOMP_ENG_PIPE_KEEP_FRAMES"); keep = e ? atoi(e) : 600; if (keep < 2) keep = 2; }   /* >= 2: never this frame's or the last one's (the delta engine reuses the last draw's) */
+    const u32 n = g.n_pipelines, now = g.frames;
+    static u32 next_try;   /* nothing old enough last time: not again before 60 frames */
+    if (next_try && (int32_t)(now - next_try) < 0) return;
+    /* the age below which a quarter of the table is older: a histogram of ages in 64-frame buckets */
+    enum { NB = 1024 };
+    static u32 hist[NB];
+    memset(hist, 0, sizeof hist);
+    for (u32 i = 0; i < n; i++) { const u32 age = now - g.pipelines[i].last_frame; hist[(age >> 6) < NB - 1u ? (age >> 6) : NB - 1u]++; }
+    u32 target = n / 4u, acc = 0, cut = NB - 1u;
+    for (int b = NB - 1; b >= 0; b--) { acc += hist[b]; if (acc >= target) { cut = (u32)b; break; } }
+    u32 min_age = cut << 6;
+    if (min_age < (u32)keep) min_age = (u32)keep;
+    u32 w = 0, freed = 0;
+    for (u32 i = 0; i < n; i++) {
+        eng_pipeline pe = g.pipelines[i];
+        if (now - pe.last_frame >= min_age) {
+            if (pe.handle) g.be->pipeline_release(g.be->user, pe.handle);
+            freed++;
+        } else g.pipelines[w++] = pe;
+    }
+    g.n_pipelines = w;
+    memset(s_pidx, 0, sizeof s_pidx); s_pidx_n = 0;   /* positions moved: eng_pidx_sync re-indexes the whole table */
+    next_try = freed ? 0u : now + 60u;
+    { static unsigned long logs; if (logs++ < 20 || !(logs & 1023u))
+        fprintf(stderr, "[rsx engine] pipeline table full: %u least recently used released (unused for %u+ frames), %u kept\n",
+                freed, min_age, w); }
+}
 /* Open-addressed index over g.pipelines by key (value = entry index + 1).
  * Entries are only ever appended, so it catches up with the table when it is
  * next used; a table that shrank (shutdown, re-init) is indexed again. */
-#define ENG_PIDX_SIZE (ENG_MAX_PIPELINES * 2u)
-static u32 s_pidx[ENG_PIDX_SIZE];
-static u32 s_pidx_n;
 static int s_pidx_on = -1;
 static void eng_pidx_set(int id, int v) { (void)id; __atomic_store_n(&s_pidx_on, v != 0, __ATOMIC_RELAXED); }
 static inline u32 eng_pidx_slot(u64 key)
@@ -4625,9 +4662,10 @@ key_done:;
         u32 i = ENG_INVALID;
         if (last_hit < g.n_pipelines && g.pipelines[last_hit].key == key) i = last_hit;
         else for (u32 p = eng_pidx_slot(key); s_pidx[p]; p = (p + 1) & (ENG_PIDX_SIZE - 1u))
-            if (g.pipelines[s_pidx[p] - 1].key == key) { i = s_pidx[p] - 1; break; }
+            if (s_pidx[p] - 1u < g.n_pipelines && g.pipelines[s_pidx[p] - 1].key == key) { i = s_pidx[p] - 1; break; }
         if (i != ENG_INVALID) {
             last_hit = i;
+            g.pipelines[i].last_frame = g.frames;
             *out_fixed = g.pipelines[i].fixed;
             s_fbf.applied = g.pipelines[i].fbf;
             if (pk0) {
@@ -4643,6 +4681,7 @@ key_done:;
         if (n && i == last_hit) continue;
         if (i < g.n_pipelines && g.pipelines[i].key == key) {
             last_hit = i;
+            g.pipelines[i].last_frame = g.frames;
             *out_fixed = g.pipelines[i].fixed;
             s_fbf.applied = g.pipelines[i].fbf;
             if (pk0) {
@@ -4653,9 +4692,40 @@ key_done:;
             return g.pipelines[i].handle;
         }
     }
+    {   /* PS3RECOMP_ENG_PIPE_CAP (test): a smaller table, so the eviction runs in a short session */
+        static u32 cap; if (!cap) { const char* e = getenv("PS3RECOMP_ENG_PIPE_CAP"); const long v = e ? strtol(e, NULL, 10) : 0; cap = v > 16 && v < ENG_MAX_PIPELINES ? (u32)v : ENG_MAX_PIPELINES; }
+        if (g.n_pipelines >= cap) eng_pipelines_evict();   /* (Dead Souls) LRU, instead of dropping the draw */
+    }
     if (g.n_pipelines >= ENG_MAX_PIPELINES) {
         rsx_lim_event(RSX_LIM_PIPELINES, 0, "engine pipeline table full: the draw is dropped");
         return 0;
+    }
+    {   /* (Dead Souls, 2026-12-02) the table filled in long sessions (32768 after ~1 h in crowds: draws dropped,
+         * the screen went black object by object). Where the new pipelines come from, every 30 s: a new
+         * (vertex, fragment) pair, or a pair seen before with other state/layout/masks. */
+        static int pg_on = -1; if (pg_on < 0) { const char* e = getenv("PS3RECOMP_ENG_PIPE_GROWTH"); pg_on = e && *e == '1'; }
+        static u64 pair_set[1u << 17]; static u32 vps[1u << 15], fps_[1u << 15];
+        static unsigned long c_new, c_newpair, c_newvp, c_newfp; static u64 t0;
+        if (pg_on) {
+        c_new++;
+        const u64 pr = (in_vp * 0x9E3779B97F4A7C15ull) ^ in_fp ^ 1ull;
+        u32 h = (u32)(pr >> 47) & ((1u << 17) - 1u);
+        while (pair_set[h] && pair_set[h] != pr) h = (h + 1u) & ((1u << 17) - 1u);
+        if (!pair_set[h]) { pair_set[h] = pr; c_newpair++; }
+        const u32 hv = (u32)((in_vp ^ (in_vp >> 29)) * 2654435761u) | 1u, hf = (u32)((in_fp ^ (in_fp >> 29)) * 2654435761u) | 1u;
+        u32 a1 = hv & ((1u << 15) - 1u); while (vps[a1] && vps[a1] != hv) a1 = (a1 + 1u) & ((1u << 15) - 1u); if (!vps[a1]) { vps[a1] = hv; c_newvp++; }
+        u32 a2 = hf & ((1u << 15) - 1u); while (fps_[a2] && fps_[a2] != hf) a2 = (a2 + 1u) & ((1u << 15) - 1u); if (!fps_[a2]) { fps_[a2] = hf; c_newfp++; }
+        const u64 now = eng_ds_now();
+        if (!t0) t0 = now;
+        if (now - t0 >= 30000000000ull) {
+            fprintf(stderr, "[pipe-growth] 30 s: %lu new pipelines (table %u of %u): %lu new (vp,fp) pairs, %lu with a known pair (other state); new programs: %lu vp, %lu fp\n",
+                    c_new, g.n_pipelines + 1u, (unsigned)ENG_MAX_PIPELINES, c_newpair, c_new - c_newpair, c_newvp, c_newfp);
+            c_new = c_newpair = c_newvp = c_newfp = 0; t0 = now;
+
+            /* the sets fill over a long run: start them over each window (counts are "new this window" then) */
+            memset(pair_set, 0, sizeof pair_set); memset(vps, 0, sizeof vps); memset(fps_, 0, sizeof fps_);
+        }
+        }
     }
 
     const uint64_t ft_c0 = PS3_FT_ON() ? ps3_ft_now() : 0;
@@ -4842,6 +4912,7 @@ key_done:;
     g.pipelines[g.n_pipelines].handle = handle;
     g.pipelines[g.n_pipelines].fixed = (u8)fixed;
     g.pipelines[g.n_pipelines].fbf = fbf_applied;
+    g.pipelines[g.n_pipelines].last_frame = g.frames;
     g.n_pipelines++;
     *out_fixed = fixed;
     return handle;

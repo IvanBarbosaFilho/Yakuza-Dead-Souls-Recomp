@@ -67,6 +67,15 @@ PS3_MODULE_HVARS(PS3_MV_DECL_R)
 #define g_wws_code_probe       (*ps3_mv_g_wws_code_probe)
 #define g_wws_read_probe       (*ps3_mv_g_wws_read_probe)
 #define g_spu_get_wide         (*ps3_mv_g_spu_get_wide)
+#define g_cri_video_dma        (*ps3_mv_g_cri_video_dma)
+#define g_spu_edge_vp_on       (*ps3_mv_g_spu_edge_vp_on)
+#define g_spu_edge_vp_sx       (*ps3_mv_g_spu_edge_vp_sx)
+#define g_spu_edge_vp_sy       (*ps3_mv_g_spu_edge_vp_sy)
+#define g_spu_edge_vp_screen   (*ps3_mv_g_spu_edge_vp_screen)
+#define g_spu_edge_shadow_k    (*ps3_mv_g_spu_edge_shadow_k)
+#define g_spu_edge_shadow_side (*ps3_mv_g_spu_edge_shadow_side)
+#define g_spu_edge_shadow_hits (*ps3_mv_g_spu_edge_shadow_hits)
+#define g_spu_ls_watch_n       (*ps3_mv_g_spu_ls_watch_n)
 
 /* The cross-fragment trampoline pointer is a thread-local of the module (TLS cannot cross a
  * module boundary): the engine reaches the calling thread's through the module's accessor,

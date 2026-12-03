@@ -568,11 +568,14 @@ static inline void spu_ls_write32(spu_context* ctx, uint32_t lsa, uint32_t val)
  * runs through here). On x86 the whole BE<->LE quadword swizzle is one
  * SSSE3 byte-shuffle instead of 16 scalar byte ops -- measured against the
  * scalar path with the same per-lane _u32 semantics. */
-#if defined(_MSC_VER)
+#if defined(__clang__) || defined(__GNUC__)   /* clang-cl too: the module's header shim has no _byteswap_ulong */
+#define SPU_BSWAP32(x) __builtin_bswap32(x)
+#define SPU_LS_FAST 1
+#elif defined(_MSC_VER)
 #include <stdlib.h>
 #define SPU_BSWAP32(x) _byteswap_ulong(x)
 #define SPU_LS_FAST 1
-#elif defined(__GNUC__) || defined(__clang__)
+#elif 0
 #define SPU_BSWAP32(x) __builtin_bswap32(x)
 #define SPU_LS_FAST 1
 #endif

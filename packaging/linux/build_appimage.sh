@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Builds Kenzan-x86_64.AppImage: the launcher, the engine, the three game modules (30/60/120),
-# the patched EBOOTs, 7-Zip, and every library they load -- glibc included, started through the
+# Builds DeadSouls-x86_64.AppImage: the launcher, the engine, the 60 FPS game module, the patched EBOOT,
+# the settings run.sh gives the game (defaults.env) and the verified job shapes, 7-Zip, and every library they load -- glibc included, started through the
 # bundle's own ld-linux so the host's glibc version does not matter. The GPU stack (libGL/libEGL/
 # libvulkan and the drivers) is the host's.
 #   nix-shell packaging/linux/shell.nix --run 'bash packaging/linux/build_appimage.sh'
@@ -13,19 +13,28 @@ rm -rf "$APP"; mkdir -p "$APP/usr/bin" "$APP/usr/lib" "$APP/usr/libexec" "$APP/u
 
 echo "== launcher"
 ( cd "$D/launcher" && cargo build --release 2>&1 | tail -1 )
-cp "$D/launcher/target/release/kenzan-launcher" "$APP/usr/bin/"
+cp "$D/launcher/target/release/deadsouls-launcher" "$APP/usr/bin/"
 
 echo "== engine, modules, executables"
 cp "$W/build/KenzanRecomp" "$APP/usr/bin/"
-for m in libInfamous2Game.so libInfamous2Game_60.so libInfamous2Game_120.so; do cp "$W/build/$m" "$APP/usr/share/kenzan/"; done
-cp "$W/EBOOT_60.elf" "$W/EBOOT_120.elf" "$APP/usr/share/kenzan/"
+cp "$W/build/libInfamous2Game_60.so" "$APP/usr/share/kenzan/"
+cp "$W/EBOOT_60.elf" "$APP/usr/share/kenzan/"
+# run.sh's settings for the game (paths left out: the launcher sets those), and the verified job shapes
+T=$(mktemp -d)
+env -i HOME="$T" PATH="$PATH" KZ_PRINT_ENV=1 bash "$D/run.sh" 2>/dev/null \
+  | grep -E '^(PS3|DS_|KZ_|GCM_|RSX_|PXN_|SPU_|ENG_)' | grep -v '=/' | grep -vE '^(KZ_PRINT_ENV|PS3_FTRACE|PS3_JOBREC)' | sort > "$APP/usr/share/kenzan/defaults.env"
+rm -rf "$T"
+echo "   defaults.env: $(wc -l < "$APP/usr/share/kenzan/defaults.env") settings"
+[ -f "$W/nchain_shapes.txt" ] && cp "$W/nchain_shapes.txt" "$APP/usr/share/kenzan/"
+# shaders translated before release (tools/make_shader_seed.py; engine PS3RECOMP_VK_SHADER_SEED)
+[ -f "$W/shader_seed/seed.lst" ] && cp -r "$W/shader_seed" "$APP/usr/share/kenzan/shader_seed"
 SEVEN=$(command -v 7zz); cp "$SEVEN" "$APP/usr/libexec/7zz"
 
 echo "== libraries"
 # the libraries the programs link, plus the ones SDL (and sdl2-compat -> SDL3) and the launcher's
 # window code dlopen at run time
 DLOPEN="libSDL3.so.0 libX11.so.6 libX11-xcb.so.1 libxcb.so.1 libXext.so.6 libXcursor.so.1 libXi.so.6 libXrandr.so.2
-        libXfixes.so.3 libXrender.so.1 libXss.so.1 libXinerama.so.1 libxkbcommon.so.0 libwayland-client.so.0
+        libXfixes.so.3 libXrender.so.1 libXss.so.1 libXinerama.so.1 libxkbcommon.so.0 libxkbcommon-x11.so.0 libwayland-client.so.0
         libwayland-cursor.so.0 libwayland-egl.so.1 libdecor-0.so.0 libpulse.so.0 libasound.so.2 libdbus-1.so.3"
 # the host's own: graphics drivers and their loaders
 SKIP='^(libGL\.|libEGL\.|libGLX|libGLdispatch|libGLES|libvulkan\.|libdrm|libgbm|libnvidia|linux-vdso|ld-linux)'
@@ -41,7 +50,7 @@ add_with_deps() {   # $1 = a file; copies every library it needs (ldd resolves t
     cp -L "$path" "$APP/usr/lib/$name"
   done
 }
-for f in "$APP/usr/bin/KenzanRecomp" "$APP/usr/bin/kenzan-launcher" "$APP/usr/libexec/7zz"; do add_with_deps "$f"; done
+for f in "$APP/usr/bin/KenzanRecomp" "$APP/usr/bin/deadsouls-launcher" "$APP/usr/libexec/7zz"; do add_with_deps "$f"; done
 for so in $DLOPEN; do
   p=$(find_lib "$so") || true
   if [ -z "${p:-}" ]; then echo "   (not found, skipped: $so)"; continue; fi
@@ -67,7 +76,7 @@ export KZ_LDSO="$HERE/usr/lib/ld-linux-x86-64.so.2"
 HOST=/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu:/usr/lib64:/lib64:/usr/lib:/lib:/run/opengl-driver/lib
 export KZ_LIBPATH="$HERE/usr/lib:$HOST"
 export PATH="$HERE/usr/bin:$PATH"
-exec "$KZ_LDSO" --library-path "$KZ_LIBPATH" "$HERE/usr/bin/kenzan-launcher" "$@"
+exec "$KZ_LDSO" --library-path "$KZ_LIBPATH" "$HERE/usr/bin/deadsouls-launcher" "$@"
 EOF
 cat > "$APP/usr/bin/7zz" <<'EOF'
 #!/bin/bash
@@ -76,12 +85,12 @@ EOF
 chmod +x "$APP/AppRun" "$APP/usr/bin/7zz"
 
 echo "== desktop entry, icon, licenses"
-cat > "$APP/kenzan.desktop" <<'EOF'
+cat > "$APP/deadsouls.desktop" <<'EOF'
 [Desktop Entry]
 Type=Application
-Name=Ryu ga Gotoku Kenzan! (PC port)
-Comment=Launcher and settings for the Ryu ga Gotoku Kenzan! PC port
-Exec=kenzan-launcher
+Name=Yakuza: Dead Souls (PC port, beta)
+Comment=Launcher and settings for the Yakuza: Dead Souls PC port
+Exec=deadsouls-launcher
 Icon=kenzan
 Categories=Game;
 Terminal=false
@@ -93,9 +102,9 @@ cp "$D/launcher/assets/OFL-ShipporiMincho.txt" "$APP/usr/share/licenses/"
 echo "== AppImage"
 RUNTIME=$OUT/runtime-x86_64
 [ -s "$RUNTIME" ] || curl -sSL -o "$RUNTIME" https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64
-rm -f "$OUT/kenzan.squashfs" "$OUT/Kenzan-x86_64.AppImage"
+rm -f "$OUT/kenzan.squashfs" "$OUT/DeadSouls-x86_64.AppImage"
 mksquashfs "$APP" "$OUT/kenzan.squashfs" -root-owned -noappend -comp zstd -Xcompression-level 15 -quiet
-cat "$RUNTIME" "$OUT/kenzan.squashfs" > "$OUT/Kenzan-x86_64.AppImage"
-chmod +x "$OUT/Kenzan-x86_64.AppImage"
+cat "$RUNTIME" "$OUT/kenzan.squashfs" > "$OUT/DeadSouls-x86_64.AppImage"
+chmod +x "$OUT/DeadSouls-x86_64.AppImage"
 rm -f "$OUT/kenzan.squashfs"
-ls -la "$OUT/Kenzan-x86_64.AppImage"
+ls -la "$OUT/DeadSouls-x86_64.AppImage"

@@ -1,5 +1,3 @@
-#include <sys/syscall.h>
-#include <unistd.h>
 /*
  * ps3recomp - cellGcmSys HLE module implementation
  *
@@ -148,7 +146,19 @@ static inline void pxw(u32 ea, u32 v) { v = __builtin_bswap32(v); memcpy(vm_base
 static u32 s_pxn_ring[PXN_N];
 static volatile u32 s_pxn_head, s_pxn_tail;   /* word counters (mod 2^32), the ring index = & (PXN_N - 1) */
 static u32 s_pxn_main_ctx, s_pxn_ring_lo, s_pxn_ring_hi;   /* the ring: [lo, hi) as its callback last saw it */
+#if defined(_WIN32) && !defined(CLOCK_THREAD_CPUTIME_ID)
+#define CLOCK_THREAD_CPUTIME_ID CLOCK_MONOTONIC   /* the drain's CPU-time diagnostics: wall time on Windows */
+#endif
 static int s_pxn_mode = -1;
+/* this thread's id (the channel's one-producer checks): portable */
+#ifdef _WIN32
+#include <windows.h>
+static long pxn_tid(void) { return (long)GetCurrentThreadId(); }
+#else
+#include <sys/syscall.h>
+#include <unistd.h>
+static long pxn_tid(void) { return (long)syscall(SYS_gettid); }
+#endif
 static unsigned long s_pxg_n, s_pxg_words, s_pxg_fb;   /* ring 1 (gs blocks) counters */
 static int s_pxn_dbg;   /* DS_PXN_DBG (read with DS_PXN) */
 static u32 gcm_ea2io(u32 ea);
@@ -179,7 +189,7 @@ static void pxn_stats(void)
 }
 static int pxn_producer_ok(void)
 {
-    static __thread long t_tid; if (!t_tid) t_tid = (long)syscall(SYS_gettid);
+    static _Thread_local long t_tid; if (!t_tid) t_tid = pxn_tid();
     const long tid = t_tid;
     if (!s_pxn_tid) s_pxn_tid = tid;
     if (tid != s_pxn_tid) { s_pxn_fb_thr++; return 0; }
@@ -349,7 +359,7 @@ int pxn_gs_block(u32 ea, const u8* be_src, u32 len, u32 out[3])
         if (on) fprintf(stderr, "[pxn] gs task blocks through the direct channel (PXN_GS_BLOCK)\n"); }
     if (!on || len < 16u || (len & 3u) || ea < s_pxn_ring_lo || ea + len > s_pxn_ring_hi) return 0;
     /* (the caller passes only the gs commands that fill holes in the title's command buffer) */
-    static __thread long t_tid; if (!t_tid) t_tid = (long)syscall(SYS_gettid);
+    static _Thread_local long t_tid; if (!t_tid) t_tid = pxn_tid();
     if (!s_pxg_tid) s_pxg_tid = t_tid;
     if (t_tid != s_pxg_tid) { s_pxg_fb++; return 0; }
     const u32 nw = len / 4u, need = 3u + nw;

@@ -34,3 +34,4 @@ tools/cri/order_test
 *.o
 *.bin
 *.before_*
+deadsouls.ini

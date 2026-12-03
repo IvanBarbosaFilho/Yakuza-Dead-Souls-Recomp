@@ -14,6 +14,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <immintrin.h>
+#ifdef _WIN32
+#include "../platform/ds_pthread_win.h"   /* threads, condition variables, posix_memalign */
+#else
+#include <pthread.h>
+#endif
 #include "spu_context.h"
 #include "spu_helpers.h"
 #include "spu_dma.h"
@@ -474,7 +479,6 @@ int spu_njob_has(uint32_t bea) { const int i = nj_find(bea); return i >= 0 && (s
 
 /* ---- DS_GS_PEEK=1 (diagnostic): every 500 ms, the gs command ring's head in guest memory and the gs_task's ring
  * state (LS 0xBC90 + 0x10..0x2F) on whichever SPU context runs it (its code at 0x3000 = the EBOOT image 0x0126A580) */
-#include <pthread.h>
 #include <unistd.h>
 extern int spu_coh_ctx_count(void);
 extern spu_context* spu_coh_ctx_at(int i);
@@ -506,3 +510,32 @@ __attribute__((constructor)) static void gs_peek_init(void)
     const char* e = getenv("DS_GS_PEEK");
     if (e && *e == '1') { pthread_t th; if (pthread_create(&th, NULL, gs_peek_main, NULL) == 0) pthread_detach(th); }
 }
+
+
+/* ---- (Dead Souls, 2026-12-02) portable time and sleep for the game module's hand-written code (the module
+ * gets no clock_gettime / nanosleep / sched_yield / prctl on Windows: only the engine's exports) ---- */
+#ifdef _WIN32
+unsigned long long ds_us_now(void)
+{
+    static LARGE_INTEGER f; LARGE_INTEGER c;
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (unsigned long long)(c.QuadPart / f.QuadPart) * 1000000ull + (unsigned long long)(c.QuadPart % f.QuadPart) * 1000000ull / (unsigned long long)f.QuadPart;
+}
+void ds_yield(void) { SwitchToThread(); }
+void ds_sleep_us(unsigned us)
+{   /* below a millisecond: yield until it passed (Windows sleeps whole ticks) */
+    if (us >= 1000u) { Sleep(us / 1000u); return; }
+    const unsigned long long t0 = ds_us_now();
+    while (ds_us_now() - t0 < us) SwitchToThread();
+}
+void ds_timer_slack_1us(void) { }
+#else
+#include <time.h>
+#include <sched.h>
+#include <sys/prctl.h>
+unsigned long long ds_us_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (unsigned long long)t.tv_sec * 1000000ull + (unsigned long long)t.tv_nsec / 1000ull; }
+void ds_yield(void) { sched_yield(); }
+void ds_sleep_us(unsigned us) { const struct timespec ts = { (time_t)(us / 1000000u), (long)(us % 1000000u) * 1000L }; nanosleep(&ts, NULL); }
+void ds_timer_slack_1us(void) { prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0); }
+#endif

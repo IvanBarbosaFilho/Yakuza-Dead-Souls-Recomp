@@ -27,7 +27,7 @@
  * real video-payload GET (>256B from a non-context EA) = it actually decoded,
  * as opposed to the 64-byte context handshake DMAs. The dispatcher's
  * YDKJ_CRI_RESUME poll-loop watches this to know real work arrived. */
-int g_cri_video_dma = 0;
+PS3_MV_DEF(int, g_cri_video_dma, , = 0)
 
 /* ---- fingerprint ------------------------------------------------------- */
 

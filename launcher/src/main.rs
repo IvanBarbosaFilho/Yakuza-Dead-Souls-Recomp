@@ -184,11 +184,9 @@ impl App {
             app.recheck();
         }
         // no game here, but an earlier version of the port has one nearby: offer it (Install tab)
-        if false && !app.st_game.ok {
-            app.near = import::find_near(&app.lay.data);
-            if !app.near.is_empty() {
-                app.tab = Tab::Install;
-            }
+        // (Dead Souls) no game yet: open on the Install tab
+        if !app.st_game.ok {
+            app.tab = Tab::Install;
         }
         // a newer release on GitHub (the bundles only: a checkout updates with git)
         if app.lay.app.is_some() {
@@ -531,6 +529,7 @@ impl eframe::App for App {
                         (Tab::Graphics, "Graphics"),
                         (Tab::Performance, "Performance"),
                         (Tab::Controls, "Controls"),
+                        (Tab::Install, "Install"),
                         (Tab::Mods, "Mods"),
                         (Tab::Log, "Log"),
                     ] {
@@ -608,7 +607,7 @@ impl eframe::App for App {
                     Tab::Graphics => ("Graphics", "Saved to deadsouls.ini. Takes effect the next time the game starts."),
                     Tab::Performance => ("Performance", "Frame rate and presets for every kind of PC."),
                     Tab::Controls => ("Controls", "Keyboard, mouse and controller. Same file as the Controls page of the in-game menu (F2)."),
-                    Tab::Install => ("Install", "Builds the game from your ISO and the community English translation."),
+                    Tab::Install => ("Install", "Installs the game from your own disc dump (ISO or folder)."),
                     Tab::Mods => ("Mods", "Files that replace the game's while you play. Your game files are never changed."),
                     Tab::Log => ("Log", "The last session. If something goes wrong, send this text."),
                 };
@@ -673,6 +672,12 @@ fn home(ui: &mut egui::Ui, app: &mut App) {
         status_line(ui, &app.st_game);
         status_line(ui, &app.st_port);
         status_line(ui, &app.st_saves);
+        if !app.st_game.ok {
+            ui.add_space(4.0);
+            if ui.link(RichText::new("Install the game from your ISO →").size(15.0)).clicked() {
+                app.tab = Tab::Install;
+            }
+        }
         if let Some(when) = last_session(&app.lay) {
             ui.add_space(2.0);
             ui.label(RichText::new(format!("Last session: {when}")).color(MUTED).size(14.0));
@@ -703,7 +708,8 @@ fn home(ui: &mut egui::Ui, app: &mut App) {
 
 /// Home's Language card: the current language and one button to the other.
 fn language_card(ui: &mut egui::Ui, app: &mut App) {
-    if !app.st_game.ok {
+    // (Dead Souls) one language (the US disc): no Language card
+    if true || !app.st_game.ok {
         return;
     }
     let running = app.lang_job.as_ref().map(|j| j.lock().map(|g| !g.done).unwrap_or(false)).unwrap_or(false)
@@ -737,7 +743,7 @@ fn language_card(ui: &mut egui::Ui, app: &mut App) {
                     port installed it so). To play in Japanese, the 1040 files it replaced are read back from your ISO once \
                     (about 4.4 GB); the translation is kept beside the game, and switching is instant from then on.")
                     .color(TEXT).size(14.0));
-                path_row(ui, "Game (ISO or folder)", "The same BLJM60064 disc the game was installed from.", &mut app.disc_path, &["iso", "ISO"], !running);
+                path_row(ui, "Game (ISO or folder)", "The same BLUS30826 disc the game was installed from.", &mut app.disc_path, &["iso", "ISO"], !running);
                 let ok = !running && !app.disc_path.trim().is_empty();
                 if ui.add_enabled(ok, egui::Button::new(RichText::new("Separate the translation").size(15.0))).clicked() {
                     let p: install::Shared = Default::default();
@@ -987,7 +993,7 @@ fn controls_tab(ui: &mut egui::Ui, app: &mut App) {
             }
         });
         let mut nin = app.inp.get("controller_settings", "nintendo_layout").map(|v| v == "label").unwrap_or(false);
-        row(ui, "Nintendo controllers by label", "On: the A button confirms (as on a Japanese PS3, A = ×). Off: by position.", |ui| {
+        row(ui, "Nintendo controllers by label", "On: the A button is × (confirm). Off: by position (B is ×).", |ui| {
             if ui.checkbox(&mut nin, "").changed() { app.inp.set_str("controller_settings", "nintendo_layout", if nin { "label" } else { "position" }); }
         });
     });
@@ -1003,7 +1009,8 @@ fn install_tab(ui: &mut egui::Ui, app: &mut App) {
         }
     });
     // already installed by an earlier version of the port: use it instead of installing again
-    if !app.st_game.ok {
+    // ((Dead Souls) off: no earlier version; a folder with PS3_GAME goes in the field below)
+    if false && !app.st_game.ok {
         section(ui, "Already installed?");
         let mut picked: Option<PathBuf> = None;
         card(ui, |ui| {
@@ -1044,18 +1051,11 @@ fn install_tab(ui: &mut egui::Ui, app: &mut App) {
     }
     section(ui, "Files");
     card(ui, |ui| {
-        path_row(ui, "Game (ISO or folder)", "Your copy of the BLJM60064 disc: the .iso file, or a folder with PS3_GAME.", &mut app.disc_path, &["iso", "ISO"], !running);
-        path_row(ui, "English translation", "The community patch archive (.7z or .zip), or the extracted folder with USRDIR and PARAM.SFO.", &mut app.patch_path, &["7z", "zip", "rar"], !running && !app.jp_only);
-        // the normal edition has no Japanese files: a Japanese-only install could not be played
-        if lang::jp_ready(&app.lay) {
-            ui.checkbox(&mut app.jp_only, RichText::new("Japanese original only (no translation; it can be added later from Home)").size(14.5));
-        } else {
-            app.jp_only = false;
-        }
-        ui.label(RichText::new("The port includes neither the game nor the translation. Translation: majDima, Arcodeaus, jurxd, PauseForTheCat, TheEdgyNerd and contributors.").color(MUTED).size(13.0));
+        path_row(ui, "Game (ISO or folder)", "Your copy of Yakuza: Dead Souls (US disc, BLUS30826): the .iso file, or a folder with PS3_GAME.", &mut app.disc_path, &["iso", "ISO"], !running);
+        ui.label(RichText::new("The port does not include the game: install it from your own disc dump. About 21 GB of free space is needed.").color(MUTED).size(13.0));
     });
     ui.add_space(12.0);
-    let ready = !running && !app.disc_path.trim().is_empty() && (app.jp_only || !app.patch_path.trim().is_empty());
+    let ready = !running && !app.disc_path.trim().is_empty();
     ui.horizontal(|ui| {
         let b = egui::Button::new(RichText::new("INSTALL").font(title(18.0)).color(if ready { Color32::WHITE } else { MUTED }))
             .fill(if ready { CRIMSON } else { FIELD })
@@ -1064,7 +1064,7 @@ fn install_tab(ui: &mut egui::Ui, app: &mut App) {
         if ui.add_enabled(ready, b).clicked() {
             let shared: install::Shared = Default::default();
             let (root, disc) = (app.root.clone(), PathBuf::from(app.disc_path.trim()));
-            let patch = (!app.jp_only).then(|| PathBuf::from(app.patch_path.trim()));
+            let patch: Option<PathBuf> = None;   // (Dead Souls) no translation
             let job = shared.clone();
             std::thread::spawn(move || install::run(root, disc, patch, job));
             app.job = Some(shared);

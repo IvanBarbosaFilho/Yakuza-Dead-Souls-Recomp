@@ -28,6 +28,7 @@
 #include "spu_jobrec.h"
 #include "ps3emu/ps3_ftrace.h"   /* PS3_FT_SPU_JOB: one span per job call (stats mode) */
 #include "../platform/win32_compat.h"
+#include "../platform/ds_pthread_win.h"   /* (Windows) the runner's pthread calls */
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -1229,6 +1230,10 @@ static void* nc_worker_main(void* arg)
 static uint32_t s_nc_start, s_nc_chain;
 static unsigned long s_nc_greq, s_nc_gpass;   /* guard releases the PPU asked for / the interpreter passed */
 static inline uint64_t nc_cmd(uint32_t ea) { uint64_t v; __atomic_load(( uint64_t*)(vm_base + ea), &v, __ATOMIC_ACQUIRE); return __builtin_bswap64(v); }
+/* (2026-12-03) where the interpreter is, for the stall report (Windows: the runner stopped after 221 laps at boot):
+ * the command it is at, what it waits for (0 none, 1 guard, 2 JTS, 3 SYNC, 4 hand-back) and since when */
+static _Atomic uint32_t s_nc_ipc; static _Atomic int s_nc_iph; static _Atomic unsigned long long s_nc_iph_ms;
+static inline void nc_phase(uint32_t pc, int ph) { s_nc_ipc = pc; s_nc_iph = ph; s_nc_iph_ms = jr_ms_now(); }
 /* the chain interpreter: the SPU job-chain policy's walk of the command list, here. The PPU writes the list as
  * the chain goes: a JTS (or a NEXT to itself) is where the chain waits for the PPU's next command */
 /* ---- what the runner runs natively: only the job shapes the shadow executor verified (DS_SHADOW=1, 0 differing
@@ -1351,6 +1356,7 @@ static int s_nc_ab_live;   /* the A/B starts with the first takeover after a nat
 static void nc_hand_back(uint32_t pc, const char* why, uint64_t cmd)
 {
     if (!strstr(why, "shape") && !strstr(why, "A/B")) s_nc_noretake = 1;   /* an opcode the runner does not run: stays emulated */
+    nc_phase(pc, 4);
     pthread_mutex_lock(&s_nc_mu);
     while (s_nc_inflight) pthread_cond_wait(&s_nc_idle_cv, &s_nc_mu);
     s_nc_hb_thread = pthread_self();
@@ -1426,6 +1432,7 @@ static void* nc_interp_main(void* arg)
     static int hb_done; const unsigned long long hb_at = (hb && !hb_done++) ? jr_ms_now() + (unsigned long long)(atof(hb) * 1000) : 0;
     for (;;) {
         const uint64_t c = nc_cmd(pc); const uint32_t hi = (uint32_t)(c >> 32), lo = (uint32_t)c;
+        s_nc_ipc = pc;
         if (hi == 0 && (lo & 0xFu) == 0xFu && lo >= 0x10000u) {                   /* GUARD */
             if ((lo & ~0xFu) != s_nc_guard) { nc_hand_back(pc, "another guard", c); return NULL; }
             if (hb_at && jr_ms_now() >= hb_at) { nc_hand_back(pc, "test hand-back", c); return NULL; }
@@ -1434,22 +1441,28 @@ static void* nc_interp_main(void* arg)
                 s_nc_ab_since = jr_ms_now();
                 nc_hand_back(pc, "A/B switch", c); return NULL;
             }
+            nc_phase(pc, 1);
             pthread_mutex_lock(&s_nc_mu);
             while (s_nc_gpass == s_nc_greq) pthread_cond_wait(&s_nc_lap_cv, &s_nc_mu);
             s_nc_gpass++;
             pthread_mutex_unlock(&s_nc_mu);
+            nc_phase(pc, 0);
             pc += 8; continue;
         }
         if ((hi == 8 && lo == 0x12) || (hi == 0 && (lo & 7u) == 3u && (lo & ~7u) == pc)) {   /* JTS / NEXT self: wait */
+            nc_phase(pc, 2);
             while (nc_cmd(pc) == c) usleep(20);
+            nc_phase(pc, 0);
             continue;
         }
         if (hi == 0 && (lo & 7u) == 3u && lo >= 0x10000u) { pc = lo & ~7u; continue; }           /* NEXT */
         if (hi == 0 && (lo == 2u || lo == 0x12u)) {                                               /* SYNC / LWSYNC */
             const uint64_t w0 = jr_qpc();
+            nc_phase(pc, 3);
             pthread_mutex_lock(&s_nc_mu);
             while (s_nc_inflight) pthread_cond_wait(&s_nc_idle_cv, &s_nc_mu);
             pthread_mutex_unlock(&s_nc_mu);
+            nc_phase(pc, 0);
             s_nc_wait_ns += jr_ns(jr_qpc() - w0);
             pc += 8; continue;
         }
@@ -1501,6 +1514,24 @@ static void* nc_stat_main(void* arg)
         fprintf(stderr, "[nchain] 5 s: %lu guard passes, %lu jobs (%lu native; %.1f us avg, %.1f us CPU), %lu bad, %lu binary loads, SYNC waits %.1f ms, in flight %u\n",
                 s_nc_gpass, (unsigned long)s_nc_jobs, (unsigned long)s_nc_native, s_nc_jobs ? s_nc_job_ns / 1e3 / s_nc_jobs : 0.0, s_nc_jobs ? s_nc_cpu_ns / 1e3 / s_nc_jobs : 0.0,
                 (unsigned long)s_nc_bad, (unsigned long)s_nc_bin_loads, s_nc_wait_ns / 1e6, s_nc_inflight);
+        {   /* no job this window while the PPU owes laps: say where the interpreter is (once per spot) */
+            pthread_mutex_lock(&s_nc_mu);
+            const unsigned long rq = s_nc_greq, ps = s_nc_gpass; const unsigned qh = s_nc_qh, qt = s_nc_qt, inf = s_nc_inflight; const int st = s_nc_state;
+            pthread_mutex_unlock(&s_nc_mu);
+            static uint32_t said_pc = 1; static int said_ph = -1;
+            const uint32_t ipc = s_nc_ipc; const int iph = s_nc_iph;
+            if (!s_nc_jobs && st == 1 && rq != ps && (ipc != said_pc || iph != said_ph)) {
+                said_pc = ipc; said_ph = iph;
+                static const char* const phn[5] = { "running", "guard wait", "JTS wait", "SYNC wait", "hand-back" };
+                const uint64_t c = nc_cmd(ipc);
+                fprintf(stderr, "[nchain] STALL: interpreter at %08X (cmd %08X_%08X), %s for %.1f s; laps asked %lu passed %lu; queue %u/%u, in flight %u\n",
+                        ipc, (uint32_t)(c >> 32), (uint32_t)c, phn[iph >= 0 && iph < 5 ? iph : 0], (jr_ms_now() - s_nc_iph_ms) / 1000.0, rq, ps, qh, qt, inf);
+                fprintf(stderr, "[nchain] STALL: program from %08X:", s_nc_start);
+                for (uint32_t k = 0; k < 48; k++) { const uint64_t x = nc_cmd(s_nc_start + 8u * k);
+                    fprintf(stderr, "%s%08X_%08X", k % 6 ? " " : "\n[nchain]   ", (uint32_t)(x >> 32), (uint32_t)x); }
+                fprintf(stderr, "\n");
+            }
+        }
         s_nc_jobs = s_nc_bad = s_nc_bin_loads = s_nc_job_ns = s_nc_wait_ns = s_nc_cpu_ns = s_nc_native = 0;
     }
     return NULL;
@@ -1564,6 +1595,15 @@ int ds_chain_guard_notify(uint32_t guard, uint32_t toc)
     }
     if (s_nc_state == 2 && pthread_equal(pthread_self(), s_nc_hb_thread)) return 0;   /* the hand-back's own notify */
     if (s_nc_state == 0) {
+        /* (2026-12-03) the takeover waits for the title's 2nd notify: the first lap is the emulated chain's. On
+         * Linux and Wine the first notify always came before any SPURS SPU context existed, so the runner took
+         * over at the 2nd; on Windows the contexts were up first and it took over at the very first notify,
+         * before the emulated kernel had ever run the chain -- it then stopped after 221 laps at boot.
+         * DS_NATIVE_CHAIN_FIRST=1 (test): take over at the first notify, waiting for a SPURS context. */
+        static int seen;
+        static int first = -1; if (first < 0) { const char* e = getenv("DS_NATIVE_CHAIN_FIRST"); first = e && *e == '1'; }
+        if (first) { for (int i = 0; i < 4000 && !spu_coh_ctx_count(); i++) usleep(500); }
+        else if (++seen < 2) return 0;
         pthread_mutex_lock(&s_nc_mu);
         if (s_nc_state == 0 && nc_start(guard)) s_nc_state = 1;
         pthread_mutex_unlock(&s_nc_mu);
