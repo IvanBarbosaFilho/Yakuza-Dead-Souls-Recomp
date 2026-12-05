@@ -24,7 +24,8 @@ its graphics drawn through Vulkan, at 1080p and up, at 60 FPS.
 
 > **You need your own copy of the game.** The release contains the port: the engine, the launcher, the game's
 > recompiled code, and two things taken from the game's program that the recompiled code needs to run: its main
-> executable (`EBOOT_60.elf`, with the 60 FPS patch applied; the recompiled code reads its data from it) and the
+> executable (`EBOOT_60.elf` with the 60 FPS patch applied, and `EBOOT.elf` as shipped for 30 FPS mode; the
+> recompiled code reads its data from them) and the
 > game's shaders already translated to Vulkan (`shader_seed`, so the game does not stutter compiling them). It
 > contains **no game data**: models, textures, sound, video and text all come from your own disc, and the port
 > does not run without it.
@@ -89,6 +90,8 @@ Install tab says which (the full list is in `work/logs/game_check.txt`). An encr
 ## What you get
 
 - **60 FPS** for the whole game, at its original speed, with the [community frame-rate patch](#credits) built in.
+  Or **30 FPS**, as on the PS3, for lighter PCs (*Frame rate* in the launcher's settings, or the *Low* preset): it
+  uses less CPU (about a quarter less on the title screen).
 - **Native 1080p and up:** internal resolution 720p / 1080p / 1440p / 4K, with SMAA or FXAA, MSAA, sharpening
   and anisotropic filtering.
 - **Any controller, plug and play,** or keyboard and mouse. You can remap every button.

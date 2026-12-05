@@ -41,7 +41,8 @@ pub const SHADOW_MODES: &[Choice] = &[
     Choice { value: "2", label: "High (2x map)" },
 ];
 pub const FPS_MODES: &[Choice] = &[
-    Choice { value: "60", label: "60 FPS" },   // (beta) the only mode the release ships and was tested
+    Choice { value: "60", label: "60 FPS" },
+    Choice { value: "30", label: "30 FPS (as on the PS3, lighter)" },
 ];
 pub const RUMBLE_MODES: &[Choice] = &[
     Choice { value: "0", label: "Off" },
@@ -102,7 +103,7 @@ pub struct Preset {
 pub const PRESETS: &[Preset] = &[
     Preset {
         name: "Low",
-        about: "For modest PCs: 720p, original shadows, 30 FPS.",
+        about: "For modest PCs: 720p, original shadows, FXAA, 30 FPS.",
         apply: |s| {
             s.resolution = "720p".into();
             s.shadows = "1".into();

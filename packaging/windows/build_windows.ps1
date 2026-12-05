@@ -133,12 +133,14 @@ if (Has 'launcher') {
 }
 
 if (Has 'modules') {
-    Write-Host '== game module (60)'
-    if (-not (Test-Path "$D\work\port60\recompiled")) { throw 'work\port60 is missing: set up the private data first (CLAUDE.md)' }
-    Invoke-Native python @('-I', "$D\tools\build_module.py", '--port', "$D\work\port60", '--engine', "$D\engine",
-        '--out', "$Build\module60", '--dll-dir', "$Build\m60", '--llvm', $Llvm, '--host', 'windows',
-        '--jobs', "$Jobs") "$Build\mod60.log"
-    Get-Content "$Build\mod60.log" -Tail 1
+    foreach ($f in '60', '30') {   # 30 = the game as shipped (work\port30 -> lift\recompiled30)
+        Write-Host "== game module ($f)"
+        if (-not (Test-Path "$D\work\port$f\recompiled")) { throw "work\port$f is missing: set up the private data first (CLAUDE.md)" }
+        Invoke-Native python @('-I', "$D\tools\build_module.py", '--port', "$D\work\port$f", '--engine', "$D\engine",
+            '--out', "$Build\module$f", '--dll-dir', "$Build\m$f", '--llvm', $Llvm, '--host', 'windows',
+            '--jobs', "$Jobs") "$Build\mod$f.log"
+        Get-Content "$Build\mod$f.log" -Tail 1
+    }
 }
 
 if (Has 'package') {
@@ -149,6 +151,8 @@ if (Has 'package') {
     Copy-Item "$Build\build-engine\KenzanRecomp.exe", "$Win\sdl2\SDL2-$Sdl2Ver\lib\x64\SDL2.dll" "$Out\engine\"
     Copy-Item "$Build\m60\Infamous2Game.dll" "$Out\engine\KenzanGame_60.dll"
     Copy-Item "$D\work\EBOOT_60.elf" "$Out\engine\"
+    Copy-Item "$Build\m30\Infamous2Game.dll" "$Out\engine\KenzanGame.dll"
+    Copy-Item "$D\work\EBOOT.elf" "$Out\engine\"
     # defaults.env: run.sh's settings, as the Linux script makes them (needs Git Bash). run.sh turns the
     # park watch off only when work/parkwatch_off exists, as it does on the Linux machine.
     $bash = 'C:\Program Files\Git\bin\bash.exe'

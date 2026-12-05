@@ -19,6 +19,10 @@ echo "== engine, modules, executables"
 cp "$W/build/KenzanRecomp" "$APP/usr/bin/"
 cp "$W/build/libInfamous2Game_60.so" "$APP/usr/share/kenzan/"
 cp "$W/EBOOT_60.elf" "$APP/usr/share/kenzan/"
+# 30 FPS: the game as shipped (lift/recompiled30 = recompiled60 with the 60 FPS patch's functions as the
+# original has them, tools/ds_lift_mode.py), built from work/port30 into work/build/m30
+cp "$W/build/m30/libInfamous2Game.so" "$APP/usr/share/kenzan/libInfamous2Game.so"
+cp "$W/EBOOT.elf" "$APP/usr/share/kenzan/"
 # run.sh's settings for the game (paths left out: the launcher sets those), and the verified job shapes
 T=$(mktemp -d)
 env -i HOME="$T" PATH="$PATH" KZ_PRINT_ENV=1 bash "$D/run.sh" 2>/dev/null \

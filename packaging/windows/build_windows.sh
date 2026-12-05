@@ -4,12 +4,15 @@
 #   engine/KenzanRecomp.exe, SDL2.dll the engine (clang-cl + lld-link, static C runtime)
 #   engine/KenzanGame_60.dll          the 60 FPS game module (tools/build_module.py --host windows)
 #   engine/EBOOT_60.elf               the frame-rate patched executable
+#   engine/KenzanGame.dll, EBOOT.elf  the 30 FPS mode: the game as shipped (work/port30)
 #   engine/defaults.env               run.sh's settings (the packaged game runs as ./run.sh does)
 #   engine/nchain_shapes.txt          the verified SPU job shapes
 #   engine/7z.exe, 7z.dll             7-Zip, for the launcher's install
 # The toolchain lives in $WIN (default work/win): xwin's MSVC CRT + Windows SDK
-# (xwin/splat), toolchain-clangcl.cmake, shell.nix, SDL2 (sdl2/, sdl2-inc/), glslang built /MT
-# (glslang-install/), rustup with the msvc target (rustup/, cargo/), 7zip/.
+# (xwin/splat), toolchain-clangcl.cmake, shell.nix, SDL2 (sdl2/, sdl2-inc/), glslang 16.2.0 WITH SPIRV-Tools
+# built /MT (glslang16-install/: the same sources and switches as build_windows.ps1 -- without SPIRV-Tools the
+# HLSL legalization passes do not run, the SPIR-V differs from Linux's and the shader seed's fingerprint does
+# not match), rustup with the msvc target (rustup/, cargo/), 7zip/.
 #   bash packaging/windows/build_windows.sh [engine] [launcher] [modules] [package]   (default: all)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
@@ -27,7 +30,8 @@ if has engine; then
     -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DPS3RECOMP_DIR='$D/engine' -DPS3RECOMP_RSX_VULKAN=ON \
     -DPS3RECOMP_BUILD_TESTS=OFF -DPS3RECOMP_RL_ACHIEVEMENTS=OFF -DPS3RECOMP_VULKAN_INCLUDE_DIR='$VH/include' \
     -DPS3RECOMP_SDL2_INCLUDE_PARENT='$WIN/sdl2-inc' -DSDL2_DIR='$WIN/sdl2/SDL2-2.32.10/cmake' \
-    -Dglslang_DIR='$WIN/glslang-install/lib/cmake/glslang' -DPS3RECOMP_REQUIRE_GUEST_PROGRAMS=ON \
+    -Dglslang_DIR='$WIN/glslang16-install/lib/cmake/glslang' -DPS3RECOMP_REQUIRE_GUEST_PROGRAMS=ON \
+    -DSPIRV-Tools-opt_DIR='$WIN/glslang16-install/SPIRV-Tools-opt/cmake' -DSPIRV-Tools_DIR='$WIN/glslang16-install/SPIRV-Tools/cmake' \
     '-DCMAKE_C_FLAGS_RELEASE=/O2 /Ob2 /DNDEBUG /Z7' '-DCMAKE_CXX_FLAGS_RELEASE=/O2 /Ob2 /DNDEBUG' \
     '-DCMAKE_EXE_LINKER_FLAGS_RELEASE=/INCREMENTAL:NO /DEBUG /OPT:REF /OPT:ICF' > '$WIN/engine-cfg.log' 2>&1 \
     && nice -n 19 ninja -C '$WIN/build-engine' -j '${JOBS:-10}' KenzanRecomp > '$WIN/engine-build.log' 2>&1" \
@@ -47,11 +51,11 @@ if has launcher; then
 fi
 
 if has modules; then
-  echo "== game module (60)"
+  echo "== game modules (60, 30)"
   mkdir -p "$WIN/llvm/bin"
   nix-shell "$WIN/shell.nix" --run "ln -sfn \$(command -v clang-cl) '$WIN/llvm/bin/clang-cl'; ln -sfn \$(command -v lld-link) '$WIN/llvm/bin/lld-link'
     cd '$D'
-    for f in 60; do
+    for f in 60 30; do
       p=work/port\$f
       nice -n 19 python3 -I tools/build_module.py --port \$p --engine engine --out '$WIN/module'\$f --dll-dir '$WIN/m'\$f \
         --llvm '$WIN/llvm' --host windows --jobs '${JOBS:-12}' > '$WIN/mod'\$f.log 2>&1 || { echo \"module \$f FAILED\"; tail -5 '$WIN/mod'\$f.log; exit 1; }
@@ -66,6 +70,9 @@ if has package; then
   cp "$WIN/build-engine/KenzanRecomp.exe" "$WIN/sdl2/SDL2-2.32.10/lib/x64/SDL2.dll" "$OUT/engine/"
   cp "$WIN/m60/Infamous2Game.dll" "$OUT/engine/KenzanGame_60.dll"
   cp "$D/work/EBOOT_60.elf" "$OUT/engine/"
+  cp "$WIN/m30/Infamous2Game.dll" "$OUT/engine/KenzanGame.dll"
+  cp "$D/work/EBOOT.elf" "$OUT/engine/"
+  cp "$D/README.md" "$OUT/"
   T=$(mktemp -d)
   env -i HOME="$T" PATH="$PATH" KZ_PRINT_ENV=1 bash "$D/run.sh" 2>/dev/null \
     | grep -E '^(PS3|DS_|KZ_|GCM_|RSX_|PXN_|SPU_|ENG_)' | grep -v '=/' | grep -vE '^(KZ_PRINT_ENV|PS3_FTRACE|PS3_JOBREC)' | sort > "$OUT/engine/defaults.env"

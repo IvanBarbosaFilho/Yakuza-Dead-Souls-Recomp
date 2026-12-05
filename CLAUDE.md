@@ -42,6 +42,13 @@ O pacote `DeadSouls-private.7z`, entregue à parte, tem:
   `lle`/`lle_spu`/`out`/`spu` → `lift/…`, e o resto (`CMakeLists.txt`, `main.cpp`, `stubs.cpp`,
   `kenzan_game.cpp`, `config.toml`, `run.sh`, `sha1_portable.h`) → `port/`.
 - `work/EBOOT_60.elf`: o EBOOT com o patch de 60 fps.
+- `lift/recompiled30` e `work/EBOOT.elf`: o modo de 30 fps (o jogo como saiu). `work/port30/` é igual ao
+  `port60/`, com `recompiled` → `lift/recompiled30`. O `recompiled30` é o `recompiled60` (com todas as edições à
+  mão) com as 98 funções que o patch de 60 muda trocadas pela versão original, feito por `tools/ds_lift_mode.py`
+  (2026-12-05). Ao editar o `recompiled60` à mão, refaça o 30: os lifts crus estão em `lift/ds30/raw60` e
+  `raw30` (`lift/ds30/lift_raw.sh`, mais `tools/fix_r1_return.py` em cada um), e
+  `python3 -I tools/ds_lift_mode.py lift/ds30/raw60 lift/ds30/raw30 lift/recompiled60 lift/recompiled30.new`.
+  A ferramenta avisa (MANUAL) se uma edição à mão cair numa função que o patch de 60 muda.
 - `work/nchain_shapes.txt`: os formatos de job de SPU verificados.
 - `work/shader_seed/`: 5803 shaders SPIR-V e 27997 receitas de pipeline (seed id `ds-20261204-1`). É o seed do
   Linux (`ds-20261203-1`, 4375 shaders e 16377 receitas, backup em `shader_seed.bak-20261203`) mais o cache de uma
