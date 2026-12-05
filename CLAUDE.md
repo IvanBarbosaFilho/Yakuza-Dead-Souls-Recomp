@@ -85,6 +85,35 @@ O módulo, na build Windows, só enxerga o que o engine exporta: `PS3_MODULE_IMP
 `PS3_MODULE_VARS` em `engine/include/ps3emu/ps3_module.h` (variáveis: `ps3_module_vars.h` + `PS3_MV_DEF`). Um
 símbolo indefinido no link do módulo quase sempre é uma entrada faltando ali.
 
+## Sincronizar Linux e Windows
+
+O git é a ponte. Antes de trabalhar, `git pull`; ao terminar uma etapa, commit e push (quando o dono pedir).
+O trabalho de 2026-12-03/04 no Windows foi feito num zip, sem git, e importado à mão no Linux (commit
+`f965fc0`, merge `cdf304d`). Clone o repositório no Windows também.
+
+- Edite com final de linha LF: `ppu_sysprx.cpp`, `ppu_hle.cpp` e `SMAA-License.txt` vieram em CRLF do Windows e
+  apareciam como reescritos por inteiro no diff.
+- Código só do Windows (APIs Win32, SEH, registradores de debug) fica dentro de `#ifdef _WIN32`, com um stub
+  no `#else`. Na importação, o hwwatch e a varredura de ponteiros do heapwatch (`ppu_loader.cpp`) não
+  compilavam no Linux.
+- O lift privado tem que ser o mesmo nos dois lados. Em 2026-12-04, o `tools/ds_jobwait_native.py` foi aplicado
+  também no lift do Linux, e os dois ficaram idênticos. No Linux, `ds_job_wait` devolve 0, então a espera gira
+  como antes.
+
+**Linux em 2026-12-04, depois do merge:**
+- engine, módulo de 60 fps, launcher e AppImage recompilados;
+- seed `ds-20261204-1` em `work/shader_seed`;
+- F2 copiado para `~/.config/deadsouls-port`.
+
+Teste sem janela de 60 s:
+- 60 flips/s;
+- 3260 voltas do chain nativo, sem STALL;
+- seed importado (5803 shaders);
+- 27997 receitas pré-compiladas, 0 falhas.
+
+A impressão digital do glslang no Linux é a mesma do Windows novo (`f94f0e00efe37055`). A etapa de shaders
+(`PS3RECOMP_VK_PREWARM_ONLY`) também funciona no Linux.
+
 ## Estado (2026-12-03)
 
 ### Corrigido (2026-12-03, falta confirmar jogando): o travamento no boot do Windows

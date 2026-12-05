@@ -3371,6 +3371,7 @@ static void hw_alloc_wrap(ppu_context* ctx)
          * each read as entity+0x11C (bytes +8/+9 are what 0034CD0C tests and passes) */
         if (ob && vm_base) {
             int hits = 0;
+#ifdef _WIN32   /* the scan reads every committed page (VirtualQuery, __try): Windows only, where the crash was */
             for (uint32_t pg = 0x00010000u; pg < 0xE0000000u && hits < 24; pg += 0x10000u) {
                 MEMORY_BASIC_INFORMATION mbi;
                 if (!VirtualQuery(vm_base + pg, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT ||
@@ -3397,6 +3398,7 @@ static void hw_alloc_wrap(ppu_context* ctx)
                     }
                 }
             }
+#endif
             fprintf(stderr, "[heapwatch]   pointer %08X: %d place(s) hold it\n", ob, hits);
             { void hww_dump_ring(void); hww_dump_ring(); }
             ds_allocmap_dump(ob);
@@ -3467,6 +3469,7 @@ static void hw_thread(void)
  * lifted code, host memcpy, fread into guest memory. Per (word, writing host function) the first 4 writes are
  * logged with the value, thread and the guest lr; the battle crash's load destination (a 0x1000 motion) holds
  * other data when the game reads it, deterministically, on Windows only: this names who wrote it. */
+#ifdef _WIN32
 static uint32_t s_hww_ea[4]; static int s_hww_n;
 struct hww_key { uint32_t fn; uint16_t i; uint16_t pad; unsigned n; };
 static hww_key s_hww_keys[512]; static std::atomic<int> s_hww_nk{0};
@@ -3576,6 +3579,14 @@ static void hww_start(void)
     fprintf(stderr, "\n");
     std::thread(hww_thread).detach();
 }
+#else   /* the debug registers through a vectored exception handler: Windows only */
+void hww_dump_ring(void) {}
+static void hww_start(void)
+{
+    const char* e = getenv("DS_HWWATCH");
+    if (e && *e) fprintf(stderr, "[hwwatch] DS_HWWATCH is Windows only: ignored\n");
+}
+#endif
 /* DS_HEAPMAP=1 (Dead Souls, 2026-12-03): the game's heap manager (0x0151A230, the one behind malloc 0x10768 /
  * free 0x107DC) as a map, polled every 20 ms. Its free (0x72D34) shows the layout: 14 heaps of 0xF0 bytes, each
  * [+0 base, +4 end) and 5 sub-ranges of 0x30 bytes at +0x30 (same two words). Logs the whole table whenever a
