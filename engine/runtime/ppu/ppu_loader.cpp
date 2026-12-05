@@ -22,6 +22,7 @@
  * have to be visible from here rather than 160 lines further down. */
 #include "../../include/ps3emu/log_first.h"   /* PS3_LOG_FIRST */
 #include <atomic>
+#include <thread>   /* DS_HEAPWATCH's thread */
 #include "../memory/guest_mem_atomic.h"   /* gm_load8..64 and gm_store_bytes: plain __atomic
                                             * builtins, needed on Windows too (the LLE paths use them) */
 #ifndef _WIN32
@@ -577,8 +578,230 @@ static void samp_rva_hit(uintptr_t rip)
     }
 }
 
+/* (Dead Souls 2026-12-04) PS3_SAMPLE_THREADS=1 (with PS3_SAMPLE=<ms>): a profile PER HOST THREAD. The buckets
+ * above mix all threads and count a blocked thread like a busy one. Here, per thread:
+ *   - its CPU in the window, exact, from GetThreadTimes (and how much of it was kernel time);
+ *   - where it RUNS: the samples whose RIP is in our code (guest func_/spu_LS_, or exe/game-dll module+RVA in
+ *     16-byte buckets; resolve offline with llvm-symbolizer and the pdb), as a share of those samples;
+ *   - where it WAITS: samples in Windows code (a wait, a sleep, a yield, QPC), named by the first return address
+ *     into our code on its stack, as a share of WALL time.
+ * (Weighting each sample by the CPU spent since the previous one was tried and dropped: a thread that works 1 ms
+ * and sleeps 4 is nearly always caught asleep, so the wait sites got the credit for the work.)
+ * Everything but the RIP and stack copy happens after ResumeThread: module lookups take the loader lock, which the
+ * stopped thread could be holding. */
+#define SAMP_THR      64
+#define SAMP_THR_KEYS 1024
+#define SAMP_THR_MODS 32
+struct SampThr {
+    DWORD    tid;
+    char     name[48];
+    int      named;
+    uint64_t last_k, last_u;     /* GetThreadTimes, 100 ns */
+    uint64_t win_k, win_u;
+    uint64_t n_all, n_run;
+    uint64_t key[SAMP_THR_KEYS];
+    uint64_t cnt[SAMP_THR_KEYS];
+};
+static SampThr*  s_thr;
+static int       s_thr_on;
+static uintptr_t s_thr_mod_base[SAMP_THR_MODS];
+static char      s_thr_mod_name[SAMP_THR_MODS][40];
+static uint64_t  s_thr_win_t0;
+
+typedef HRESULT (WINAPI *samp_gtd_fn)(HANDLE, PWSTR*);
+
+static int samp_thr_mod(uintptr_t rip, uintptr_t* base_out)
+{
+    HMODULE h = NULL;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCSTR)rip, &h) || !h) return -1;
+    const uintptr_t b = (uintptr_t)h;
+    *base_out = b;
+    for (int k = 0; k < SAMP_THR_MODS; k++) {
+        if (s_thr_mod_base[k] == b) return k;
+        if (!s_thr_mod_base[k]) {
+            char path[MAX_PATH];
+            if (!GetModuleFileNameA(h, path, sizeof path)) return -1;
+            const char* nm = strrchr(path, 92); nm = nm ? nm + 1 : path;
+            strncpy(s_thr_mod_name[k], nm, sizeof s_thr_mod_name[k] - 1);
+            s_thr_mod_base[k] = b;
+            return k;
+        }
+    }
+    return -1;
+}
+
+/* The stack of the sampled thread, copied while it is stopped (2 KB: system waits are a few frames deep). */
+static uintptr_t s_thr_stk[256];
+static int       s_thr_stk_n;
+static void samp_thr_stack_copy(const uintptr_t* sp)
+{
+    s_thr_stk_n = 0;
+    /* clang's __try does not catch a fault in this function's own loads: stay inside the stack's region */
+    MEMORY_BASIC_INFORMATION mi;
+    if (!VirtualQuery(sp, &mi, sizeof mi) || mi.State != MEM_COMMIT) return;
+    const uintptr_t end = (uintptr_t)mi.BaseAddress + mi.RegionSize;
+    int n = (int)((end - (uintptr_t)sp) / sizeof(uintptr_t));
+    if (n > 256) n = 256;
+    for (int i = 0; i < n; i++) s_thr_stk[i] = sp[i];
+    s_thr_stk_n = n;
+}
+/* Our code: the exe and the game module, not Windows'. */
+static int samp_thr_ours(int m)
+{
+    static uintptr_t exe; if (!exe) exe = (uintptr_t)GetModuleHandleA(NULL);
+    return s_thr_mod_base[m] == exe || strstr(s_thr_mod_name[m], "Game") != nullptr;
+}
+/* The first return address on the copied stack that points into our code just after a call instruction. */
+static uintptr_t samp_thr_caller(uintptr_t* base)
+{
+    for (int i = 0; i < s_thr_stk_n; i++) {
+        const uintptr_t v = s_thr_stk[i];
+        if (v < 0x10000) continue;
+        uintptr_t b = 0;
+        const int m = samp_thr_mod(v, &b);
+        if (m < 0 || !samp_thr_ours(m)) continue;
+        int call = 0;
+        __try {
+            const uint8_t* q = (const uint8_t*)v;
+            if (q[-5] == 0xE8) call = 1;                                         /* call rel32 */
+            for (int k = 2; k <= 7 && !call; k++)                                /* call r/m (FF /2) */
+                if (q[-k] == 0xFF && ((q[-k + 1] >> 3) & 7) == 2) call = 1;
+        } __except (1) { call = 0; }
+        if (call) { *base = b; return v; }
+    }
+    return 0;
+}
+
+static void samp_thr_hit(DWORD tid, HANDLE h, uintptr_t rip, uint32_t guest)
+{
+    if (!s_thr) return;
+    SampThr* t = nullptr;
+    for (int k = 0; k < SAMP_THR; k++) {
+        if (s_thr[k].tid == tid) { t = &s_thr[k]; break; }
+        if (!s_thr[k].tid) { t = &s_thr[k]; t->tid = tid; break; }
+    }
+    if (!t) return;
+    FILETIME fc, fe, fk, fu;
+    if (!GetThreadTimes(h, &fc, &fe, &fk, &fu)) return;
+    const uint64_t kt = ((uint64_t)fk.dwHighDateTime << 32) | fk.dwLowDateTime;
+    const uint64_t ut = ((uint64_t)fu.dwHighDateTime << 32) | fu.dwLowDateTime;
+    if (!t->named) {
+        t->named = 1;
+        static samp_gtd_fn gtd = (samp_gtd_fn)(void*)GetProcAddress(GetModuleHandleA("kernelbase.dll"), "GetThreadDescription");
+        PWSTR w = nullptr;
+        if (gtd && SUCCEEDED(gtd(h, &w)) && w) {
+            WideCharToMultiByte(CP_UTF8, 0, w, -1, t->name, (int)sizeof t->name - 1, NULL, NULL);
+            LocalFree(w);
+        }
+        if (!t->name[0]) {   /* no description: name it by its start routine (module+RVA) */
+            typedef LONG (WINAPI *nqit_fn)(HANDLE, int, PVOID, ULONG, PULONG);
+            static nqit_fn nq = (nqit_fn)(void*)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationThread");
+            uintptr_t start = 0, base = 0;
+            if (nq && nq(h, 9 /* ThreadQuerySetWin32StartAddress */, &start, sizeof start, NULL) == 0 && start) {
+                const int m = samp_thr_mod(start, &base);
+                if (m >= 0) snprintf(t->name, sizeof t->name, "start %s+0x%llX", s_thr_mod_name[m],
+                                     (unsigned long long)(start - base));
+            }
+        }
+        t->last_k = kt; t->last_u = ut;
+        return;
+    }
+    t->win_k += kt - t->last_k; t->win_u += ut - t->last_u;
+    t->last_k = kt; t->last_u = ut;
+    uint64_t key;
+    if (guest) key = (1ull << 62) | guest;
+    else {
+        uintptr_t base = 0;
+        const int m = samp_thr_mod(rip, &base);
+        key = m < 0 ? (3ull << 62) : ((2ull << 62) | ((uint64_t)m << 40) | (uint64_t)((rip - base) >> 4));
+        if (m >= 0 && !samp_thr_ours(m)) {   /* system code (a wait, a syscall): name it by our caller */
+            uintptr_t cb = 0; const uintptr_t ca = samp_thr_caller(&cb);
+            if (ca) {
+                const int cm = samp_thr_mod(ca, &cb);
+                if (cm >= 0) key = (2ull << 62) | (1ull << 56) | ((uint64_t)(m & 0x1F) << 50) | ((uint64_t)((rip - base) >> 4 & 0x3FFFF) << 32)
+                                 | ((uint64_t)(cm & 0xFF) << 24) | (uint64_t)((ca - cb) >> 4 & 0xFFFFFF);
+            }
+        }
+    }
+    t->n_all++;
+    if (!(key >> 56 & 1) && (key >> 62) != 3) t->n_run++;
+    for (uint32_t i = (uint32_t)((key * 0x9E3779B97F4A7C15ull) >> 54) % SAMP_THR_KEYS, n = 0; n < SAMP_THR_KEYS;
+         n++, i = (i + 1) % SAMP_THR_KEYS) {
+        if (t->key[i] == key) { t->cnt[i]++; return; }
+        if (!t->key[i]) { t->key[i] = key; t->cnt[i] = 1; return; }
+    }
+}
+
+static void samp_thr_print(SampThr* t, int waits)
+{
+    const uint64_t den = waits ? t->n_all : t->n_run;
+    if (!den) return;
+    for (int rr = 0; rr < 10; rr++) {
+        int bj = -1; uint64_t bc = 0;
+        for (int k = 0; k < SAMP_THR_KEYS; k++) {
+            const uint64_t key = t->key[k];
+            if (!key || t->cnt[k] <= bc) continue;
+            const int is_wait = (int)(key >> 56 & 1) || (key >> 62) == 3;
+            if (is_wait != waits) continue;
+            bc = t->cnt[k]; bj = k;
+        }
+        if (bj < 0) break;
+        const double pc = 100.0 * (double)bc / (double)den;
+        if (pc < 2.0) break;
+        const uint64_t key = t->key[bj];
+        const unsigned kind = (unsigned)(key >> 62);
+        if (kind == 1) {
+            const uint32_t g = (uint32_t)key;
+            fprintf(stderr, "[samp-thr]     run  %5.1f%%  %s%08X\n", pc, (g & 0x80000000u) ? "spu_LS_" : "func_", g & 0x7FFFFFFFu);
+        } else if (kind == 2 && (key >> 56 & 1)) {
+            const int m = (int)(key >> 50 & 0x1F), cm = (int)(key >> 24 & 0xFF);
+            fprintf(stderr, "[samp-thr]     wall %5.1f%%  %s+0x%06llX  called from %s+0x%08llX\n", pc, s_thr_mod_name[m],
+                    (unsigned long long)((key >> 32 & 0x3FFFF) << 4), s_thr_mod_name[cm], (unsigned long long)((key & 0xFFFFFF) << 4));
+        } else if (kind == 2) {
+            const int m = (int)((key >> 40) & 0xFF);
+            fprintf(stderr, "[samp-thr]     %s %5.1f%%  %s+0x%08llX\n", waits ? "wall" : "run ", pc, s_thr_mod_name[m],
+                    (unsigned long long)((key & 0xFFFFFFFFFFull) << 4));
+        } else fprintf(stderr, "[samp-thr]     wall %5.1f%%  (no module)\n", pc);
+        t->cnt[bj] = 0;
+    }
+}
+
+static void samp_thr_report(void)
+{
+    if (!s_thr) return;
+    const uint64_t now = GetTickCount64();
+    const double secs = s_thr_win_t0 ? (double)(now - s_thr_win_t0) / 1000.0 : 0.0;
+    s_thr_win_t0 = now;
+    if (secs > 0.0) fprintf(stderr, "[samp-thr] --- %.1f s: CPU per thread (GetThreadTimes); run = share of its samples in our code, wall = share of wall time in a Windows call ---\n", secs);
+    for (int r = 0; r < SAMP_THR && secs > 0.0; r++) {
+        int bi = -1; uint64_t best = 0;
+        for (int k = 0; k < SAMP_THR; k++) {
+            const uint64_t c = s_thr[k].win_k + s_thr[k].win_u;
+            if (c > best) { best = c; bi = k; }
+        }
+        if (bi < 0) break;
+        SampThr* t = &s_thr[bi];
+        const double core = (double)(t->win_k + t->win_u) * 1e-7 / secs;
+        if (core >= 0.02) {
+            fprintf(stderr, "[samp-thr] tid %-6lu %-36s %5.1f%% of a core (kernel %4.1f%%), %llu samples, %llu in our code\n",
+                    (unsigned long)t->tid, t->name[0] ? t->name : "(no name)", 100.0 * core,
+                    100.0 * (double)t->win_k * 1e-7 / secs, (unsigned long long)t->n_all, (unsigned long long)t->n_run);
+            samp_thr_print(t, 0);
+            samp_thr_print(t, 1);
+        }
+        t->win_k = t->win_u = 0;                 /* consumed: the next rank skips it */
+    }
+    for (int k = 0; k < SAMP_THR; k++) {
+        s_thr[k].win_k = s_thr[k].win_u = 0; s_thr[k].n_all = s_thr[k].n_run = 0;
+        memset(s_thr[k].key, 0, sizeof s_thr[k].key); memset(s_thr[k].cnt, 0, sizeof s_thr[k].cnt);
+    }
+    fflush(stderr);
+}
+
 static void samp_report(void)
 {
+    samp_thr_report();
     fprintf(stderr, "[samp] %llu samples, %llu in guest code (%.1f%%)\n",
             (unsigned long long)s_samp_total, (unsigned long long)s_samp_guest,
             s_samp_total ? 100.0 * (double)s_samp_guest / (double)s_samp_total : 0.0);
@@ -683,14 +906,17 @@ static DWORD WINAPI samp_thread(LPVOID p)
             if (Thread32First(snap, &te)) do {
                 if (te.th32OwnerProcessID != pid || te.th32ThreadID == self) continue;
                 if (s_samp_main > 0 && te.th32ThreadID != s_samp_boot_tid) continue;
-                HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT,
+                HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
                                       FALSE, te.th32ThreadID);
                 if (!h) continue;
+                uintptr_t thr_rip = 0; uint32_t thr_g = 0; int thr_ok = 0;
                 if (SuspendThread(h) != (DWORD)-1) {
                     CONTEXT c; c.ContextFlags = CONTEXT_CONTROL;
                     if (GetThreadContext(h, &c)) {
                         s_samp_total++;
                         uint32_t g = samp_lookup((uintptr_t)c.Rip);
+                        thr_rip = (uintptr_t)c.Rip; thr_g = g; thr_ok = 1;
+                        if (s_thr_on && !g) samp_thr_stack_copy((const uintptr_t*)c.Rsp);
                         if (!g && s_samp_main > 0) g = samp_stack_guest(h, &c);
                         if (g) { s_samp_guest++; samp_hit(g); samp_tid_hit(te.th32ThreadID);
                                  samp_tid2(te.th32ThreadID, 1, 0); }
@@ -700,6 +926,7 @@ static DWORD WINAPI samp_thread(LPVOID p)
                     }
                     ResumeThread(h);
                 }
+                if (thr_ok && s_thr_on) samp_thr_hit(te.th32ThreadID, h, thr_rip, thr_g);
                 CloseHandle(h);
             } while (Thread32Next(snap, &te));
             CloseHandle(snap);
@@ -766,6 +993,8 @@ void ps3_sampler_start(void)
     unsigned ms = (unsigned)atoi(e); if (!ms) ms = 5;
     s_samp_boot_tid = GetCurrentThreadId();
     s_samp_main = getenv("PS3_SAMPLE_MAIN") ? 1 : 0;
+    { const char* st = getenv("PS3_SAMPLE_THREADS");
+      if (st && *st == '1') { s_thr = (SampThr*)calloc(SAMP_THR, sizeof(SampThr)); s_thr_on = s_thr != nullptr; } }
     /* Self-check: does .pdata actually describe the lifted bodies? If not, the
      * exact attribution mode misses ALL guest code by construction and its "0
      * guest samples" means nothing. Print it rather than assume either way. */
@@ -858,6 +1087,7 @@ extern "C" void spu_coh_notify_write(uint32_t addr);
 extern "C" void spu_coh_notify_write_from_ppu(uint32_t addr);
 extern "C" void spu_coh_ppu_reserve(uint32_t ea);
 extern "C" int  spu_coh_ppu_holds(uint32_t ea);
+extern "C" void ds_allocmap_dump(uint32_t ea);   /* DS_ALLOCMAP=1, below */
 extern "C" void spu_coh_ppu_drop(void);
 
 /* ---------------------------------------------------------------------------
@@ -3020,6 +3250,802 @@ extern "C" void ppu_hook_call(ppu_context* ctx, ppu_hook_body body)
     }
 }
 
+/* ---- DS_HEAPWATCH=1 (Dead Souls, 2026-12-03): the title's allocator, watched.
+ * The 2nd battle's crash: the battle setup asks the allocator behind TOC-0x7640 (its vtable +0x10 = alloc(this,
+ * size, align), +0x14 = free(this, ptr)) for memory, gets NULL and uses it. Its two methods are called through
+ * the vtable (indirect calls), so they are wrapped here by overwriting their entries in the address map: every
+ * call through a pointer counts, a direct call from the lift does not. Every 10 s (and on each failure) the log
+ * gets, per allocator object, the calls, the live blocks and bytes, and the call sites holding the most bytes --
+ * what fills the heap before the battle. DS_HEAPWATCH_TOC_OFF=<hex> another TOC slot. */
+/* every wrapped method: its guest code and the lifted body (an indirect call leaves the target in ctr) */
+struct hw_fn { uint32_t code; ppu_fn orig; };
+static hw_fn s_hw_fa[32], s_hw_ff[32]; static std::atomic<int> s_hw_nfa{0}, s_hw_nff{0};
+static ppu_fn hw_orig(const hw_fn* t, int n, uint32_t code) { for (int i = 0; i < n; i++) if (t[i].code == code) return t[i].orig; return nullptr; }
+static std::atomic_flag s_hw_lock = ATOMIC_FLAG_INIT;
+#define HW_MAP_BITS 20
+struct hw_blk { uint32_t ptr, size, site, obj; };
+static hw_blk* s_hw_map;                                  /* open addressing, ptr 0 = empty, ~0 = deleted */
+struct hw_obj { uint32_t obj; uint64_t allocs, frees, fails, unknown_frees, live_n, live_b, peak_b; };
+static hw_obj s_hw_obj[16]; static int s_hw_nobj;
+struct hw_site { uint32_t site; uint64_t live_n, live_b, allocs; };
+static hw_site s_hw_site[1024]; static int s_hw_nsite;
+static uint64_t s_hw_last_fail_print;
+static void hw_lock(void) { while (s_hw_lock.test_and_set(std::memory_order_acquire)) { } }
+static void hw_unlock(void) { s_hw_lock.clear(std::memory_order_release); }
+static hw_obj* hw_obj_of(uint32_t obj)
+{
+    for (int i = 0; i < s_hw_nobj; i++) if (s_hw_obj[i].obj == obj) return &s_hw_obj[i];
+    if (s_hw_nobj == 16) return &s_hw_obj[15];
+    hw_obj* o = &s_hw_obj[s_hw_nobj++]; memset(o, 0, sizeof *o); o->obj = obj; return o;
+}
+static hw_site* hw_site_of(uint32_t site)
+{
+    for (int i = 0; i < s_hw_nsite; i++) if (s_hw_site[i].site == site) return &s_hw_site[i];
+    if (s_hw_nsite == 1024) return &s_hw_site[1023];
+    hw_site* s = &s_hw_site[s_hw_nsite++]; memset(s, 0, sizeof *s); s->site = site; return s;
+}
+static void hw_print_locked(const char* why)
+{
+    fprintf(stderr, "[heapwatch] %s\n", why);
+    for (int i = 0; i < s_hw_nobj; i++) {
+        const hw_obj* o = &s_hw_obj[i];
+        fprintf(stderr, "[heapwatch]   allocator %08X: %llu allocs, %llu frees (%llu of blocks not seen), %llu FAILED; live %llu blocks %.1f KB (peak %.1f KB)\n",
+                o->obj, (unsigned long long)o->allocs, (unsigned long long)o->frees, (unsigned long long)o->unknown_frees,
+                (unsigned long long)o->fails, (unsigned long long)o->live_n, o->live_b / 1024.0, o->peak_b / 1024.0);
+    }
+    int idx[12]; int n = 0;   /* the 12 call sites holding the most live bytes */
+    for (int k = 0; k < 12; k++) {
+        int best = -1;
+        for (int i = 0; i < s_hw_nsite; i++) {
+            int used = 0; for (int j = 0; j < n; j++) if (idx[j] == i) used = 1;
+            if (!used && s_hw_site[i].live_b && (best < 0 || s_hw_site[i].live_b > s_hw_site[best].live_b)) best = i;
+        }
+        if (best < 0) break; idx[n++] = best;
+    }
+    for (int j = 0; j < n; j++) {
+        const hw_site* s = &s_hw_site[idx[j]];
+        fprintf(stderr, "[heapwatch]   site lr=%08X: live %llu blocks %.1f KB (%llu allocs so far)\n", s->site,
+                (unsigned long long)s->live_n, s->live_b / 1024.0, (unsigned long long)s->allocs);
+    }
+}
+static void hw_alloc_wrap(ppu_context* ctx)
+{
+    const uint32_t obj = (uint32_t)ctx->gpr[3], size = (uint32_t)ctx->gpr[4], align = (uint32_t)ctx->gpr[5];
+    const uint32_t site = (uint32_t)ctx->lr;
+    ppu_fn orig = hw_orig(s_hw_fa, s_hw_nfa.load(), (uint32_t)ctx->ctr);
+    if (!orig) { fprintf(stderr, "[heapwatch] alloc wrapper reached with ctr=%08X: not a wrapped method\n", (uint32_t)ctx->ctr); return; }
+    orig(ctx);
+    const uint32_t p = (uint32_t)ctx->gpr[3];
+    hw_lock();
+    hw_obj* o = hw_obj_of(obj); o->allocs++;
+    if (!p) {
+        o->fails++;
+        char why[160]; snprintf(why, sizeof why, "alloc FAILED: allocator %08X, size %u (0x%X), align 0x%X, from lr=%08X", obj, size, size, align, site);
+        const uint64_t now = (uint64_t)time(NULL);
+        if (o->fails <= 4 || now != s_hw_last_fail_print) { s_hw_last_fail_print = now; hw_print_locked(why); }
+        if (site == 0x00E8BE04u && o->fails <= 4) {
+            /* the battle crash: the size came from func_00E6A908(r29 = object, r28 = index) -- a 64-byte record
+             * at [object+0x34] + index*64. Dump both and the heap blocks they sit in (who allocated them). */
+            const uint32_t ob = (uint32_t)ctx->gpr[29], ix = (uint32_t)ctx->gpr[28];
+            const uint32_t tb = ob ? vm_read32(ob + 0x34) : 0, en = tb + ix * 64u;
+            fprintf(stderr, "[heapwatch]   size source: object %08X index %u table %08X record %08X\n", ob, ix, tb, en);
+            auto dump = [](const char* what, uint32_t a, unsigned n) {
+                if (!a || a >= 0xF0000000u) return;
+                fprintf(stderr, "[heapwatch]   %s %08X:", what, a);
+                for (unsigned k = 0; k < n; k += 4) fprintf(stderr, "%s%08X", (k % 32) ? " " : "\n[heapwatch]     ", vm_read32(a + k));
+                fprintf(stderr, "\n");
+            };
+            dump("object", ob, 0x60); dump("record", en, 0x40);
+            if (ix) dump("record[index-1]", en - 64u, 0x40);
+            dump("record[0]", tb, 0x40);
+            const uint32_t want[3] = { ob, tb, en };
+            const char* wn[3] = { "object", "table", "record" };
+            for (int w = 0; w < 3; w++) {
+                int found = 0;
+                for (uint32_t i = 0; i < (1u << HW_MAP_BITS) && !found; i++) {
+                    const hw_blk* b = &s_hw_map[i];
+                    if (b->ptr && b->ptr != ~0u && want[w] >= b->ptr && want[w] < b->ptr + b->size) {
+                        fprintf(stderr, "[heapwatch]   %s %08X is in block %08X+%X (size %u) allocated from lr=%08X\n", wn[w], want[w], b->ptr, want[w] - b->ptr, b->size, b->site);
+                        found = 1;
+                    }
+                }
+                if (!found) fprintf(stderr, "[heapwatch]   %s %08X is in no live block this watch saw\n", wn[w], want[w]);
+            }
+        }
+    } else {
+        uint32_t i = (p >> 4) * 2654435761u >> (32 - HW_MAP_BITS), probes = 0;
+        while (s_hw_map[i].ptr && s_hw_map[i].ptr != ~0u && s_hw_map[i].ptr != p && probes++ < (1u << HW_MAP_BITS)) i = (i + 1) & ((1u << HW_MAP_BITS) - 1);
+        if (s_hw_map[i].ptr == p) {   /* handed out again without a free we saw: drop the old record */
+            hw_obj* oo = hw_obj_of(s_hw_map[i].obj); oo->live_n--; oo->live_b -= s_hw_map[i].size;
+            hw_site* os = hw_site_of(s_hw_map[i].site); os->live_n--; os->live_b -= s_hw_map[i].size;
+        }
+        s_hw_map[i].ptr = p; s_hw_map[i].size = size; s_hw_map[i].site = site; s_hw_map[i].obj = obj;
+        o->live_n++; o->live_b += size; if (o->live_b > o->peak_b) o->peak_b = o->live_b;
+        hw_site* s = hw_site_of(site); s->live_n++; s->live_b += size; s->allocs++;
+    }
+    const int redump = !p && site == 0x00E8BE04u && o->fails <= 2;
+    hw_unlock();
+    if (redump) {   /* is the object relocated a moment later (a race), or never? */
+        const uint32_t ob = (uint32_t)ctx->gpr[29];
+        /* where is this (wrong) pointer kept? func_0034CD0C took it from entity+0x11C: every word holding it,
+         * each read as entity+0x11C (bytes +8/+9 are what 0034CD0C tests and passes) */
+        if (ob && vm_base) {
+            int hits = 0;
+            for (uint32_t pg = 0x00010000u; pg < 0xE0000000u && hits < 24; pg += 0x10000u) {
+                MEMORY_BASIC_INFORMATION mbi;
+                if (!VirtualQuery(vm_base + pg, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT ||
+                    (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) continue;
+                for (uint32_t a = pg; a < pg + 0x10000u && hits < 24; a += 4) {
+                    uint32_t w;
+                    __try { w = __builtin_bswap32(*(const uint32_t*)(vm_base + a)); } __except (1) { break; }
+                    if (w != ob) continue;
+                    hits++;
+                    const uint32_t e = a - 0x11Cu;
+                    fprintf(stderr, "[heapwatch]   pointer %08X kept at %08X (as entity+0x11C: entity %08X, +8=%02X +9=%02X):", ob, a, e,
+                            vm_read32(e + 8) >> 24, (vm_read32(e + 8) >> 16) & 0xFF);
+                    for (unsigned q = 0; q < 0x20; q += 4) fprintf(stderr, " %08X", vm_read32(e + q));
+                    fprintf(stderr, " | +0x100: ");
+                    for (unsigned q = 0x100; q < 0x130; q += 4) fprintf(stderr, " %08X", vm_read32(e + q));
+                    fprintf(stderr, "\n");
+                    /* the whole holder, hex + text: the request's path names the file it is for */
+                    for (uint32_t r = a - 0x140u; r < a + 0x40u; r += 0x20u) {
+                        fprintf(stderr, "[heapwatch]     %08X:", r);
+                        for (unsigned q = 0; q < 0x20; q += 4) fprintf(stderr, " %08X", vm_read32(r + q));
+                        fprintf(stderr, "  |");
+                        for (unsigned q = 0; q < 0x20; q++) { const uint8_t ch = vm_base[r + q]; fputc(ch >= 0x20 && ch < 0x7F ? ch : '.', stderr); }
+                        fprintf(stderr, "|\n");
+                    }
+                }
+            }
+            fprintf(stderr, "[heapwatch]   pointer %08X: %d place(s) hold it\n", ob, hits);
+            { void hww_dump_ring(void); hww_dump_ring(); }
+            ds_allocmap_dump(ob);
+        }
+        for (int k = 0; k < 2 && ob; k++) {
+            Sleep(k ? 270 : 30);
+            fprintf(stderr, "[heapwatch]   object %08X %d ms later:", ob, k ? 300 : 30);
+            for (unsigned q = 0; q < 0x60; q += 4) fprintf(stderr, "%s%08X", (q % 32) ? " " : "\n[heapwatch]     ", vm_read32(ob + q));
+            fprintf(stderr, "\n");
+        }
+    }
+}
+static void hw_free_wrap(ppu_context* ctx)
+{
+    const uint32_t obj = (uint32_t)ctx->gpr[3], p = (uint32_t)ctx->gpr[4];
+    if (p) {
+        hw_lock();
+        hw_obj* o = hw_obj_of(obj); o->frees++;
+        uint32_t i = (p >> 4) * 2654435761u >> (32 - HW_MAP_BITS), probes = 0;
+        while (s_hw_map[i].ptr && s_hw_map[i].ptr != p && probes++ < (1u << HW_MAP_BITS)) i = (i + 1) & ((1u << HW_MAP_BITS) - 1);
+        if (s_hw_map[i].ptr == p) {
+            hw_obj* oo = hw_obj_of(s_hw_map[i].obj); oo->live_n--; oo->live_b -= s_hw_map[i].size;
+            hw_site* s = hw_site_of(s_hw_map[i].site); s->live_n--; s->live_b -= s_hw_map[i].size;
+            s_hw_map[i].ptr = ~0u;
+        } else o->unknown_frees++;
+        hw_unlock();
+    }
+    ppu_fn orig = hw_orig(s_hw_ff, s_hw_nff.load(), (uint32_t)ctx->ctr);
+    if (orig) orig(ctx); else fprintf(stderr, "[heapwatch] free wrapper reached with ctr=%08X: not a wrapped method\n", (uint32_t)ctx->ctr);
+}
+static void hw_wrap(hw_fn* t, std::atomic<int>* n, uint32_t code, ppu_fn wrap, const char* what)
+{
+    for (int i = 0; i < n->load(); i++) if (t[i].code == code) return;
+    if (n->load() >= 32) return;
+    ppu_fn orig = ppu_lookup_slow(code);
+    if (!orig || orig == wrap) { fprintf(stderr, "[heapwatch] %s %08X not lifted: not watched\n", what, code); return; }
+    const int k = n->load(); t[k].code = code; t[k].orig = orig; n->store(k + 1);
+    ppu_register_function(code, wrap);
+}
+static void hw_thread(void)
+{
+    /* the slot holds a pointer to the CURRENT allocator: follow it, and wrap the methods of every allocator class
+     * that shows up there */
+    const char* off_e = getenv("DS_HEAPWATCH_TOC_OFF");
+    const uint32_t slot = 0x013618B8u - (off_e ? (uint32_t)strtoul(off_e, NULL, 16) : 0x7640u);
+    uint32_t last_obj = 0; unsigned ticks = 0;
+    for (;;) {
+        Sleep(20);
+        if (++ticks % 500 == 0 && s_hw_nfa.load()) { hw_lock(); hw_print_locked("10 s"); hw_unlock(); }
+        if (!vm_base) continue;
+        const uint32_t p = vm_read32(slot); if (!p || p >= 0xF0000000u) continue;
+        const uint32_t obj = vm_read32(p); if (!obj || obj >= 0xF0000000u || obj == last_obj) continue;
+        const uint32_t vt = vm_read32(obj); if (!vt || vt >= 0x30000000u) continue;
+        const uint32_t ao = vm_read32(vt + 0x10), fo = vm_read32(vt + 0x14);
+        if (!ao || !fo || ao >= 0x30000000u || fo >= 0x30000000u) continue;
+        const uint32_t a_code = vm_read32(ao), f_code = vm_read32(fo);
+        if (!a_code || !f_code) continue;
+        last_obj = obj;
+        fprintf(stderr, "[heapwatch] current allocator (%08X -> %08X) is now %08X (vtable %08X: alloc %08X, free %08X); vtable[0..0x2C]:", slot, p, obj, vt, a_code, f_code);
+        for (uint32_t k = 0; k < 12; k++) { const uint32_t o = vm_read32(vt + 4 * k); fprintf(stderr, " %08X", o && o < 0x30000000u ? vm_read32(o) : o); }
+        fprintf(stderr, "\n");
+        hw_wrap(s_hw_fa, &s_hw_nfa, a_code, hw_alloc_wrap, "alloc");
+        hw_wrap(s_hw_ff, &s_hw_nff, f_code, hw_free_wrap, "free");
+    }
+}
+/* DS_HWWATCH=<ea>[,<ea>...] (Dead Souls, 2026-12-03): up to 4 guest words under the CPU's debug registers, on
+ * every thread of the process (re-armed every 250 ms for new threads). Each write traps, whoever makes it --
+ * lifted code, host memcpy, fread into guest memory. Per (word, writing host function) the first 4 writes are
+ * logged with the value, thread and the guest lr; the battle crash's load destination (a 0x1000 motion) holds
+ * other data when the game reads it, deterministically, on Windows only: this names who wrote it. */
+static uint32_t s_hww_ea[4]; static int s_hww_n;
+struct hww_key { uint32_t fn; uint16_t i; uint16_t pad; unsigned n; };
+static hww_key s_hww_keys[512]; static std::atomic<int> s_hww_nk{0};
+struct hww_rec { uint32_t ea, v, fn; DWORD tid; uint64_t gtid; };
+static hww_rec s_hww_ring[32]; static std::atomic<unsigned> s_hww_rn{0};   /* the last 32 writes, whoever */
+void hww_dump_ring(void)
+{
+    const unsigned n = s_hww_rn.load();
+    if (!s_hww_n) return;
+    fprintf(stderr, "[hwwatch] last %u write(s) to the watched words (oldest first):\n", n < 32 ? n : 32);
+    for (unsigned j = n < 32 ? 0 : n - 32; j < n; j++) { const hww_rec& r = s_hww_ring[j & 31];
+        fprintf(stderr, "[hwwatch]   #%u %08X <- %08X by func_%08X thread %lu guest tid %llu\n", j, r.ea, r.v, r.fn, r.tid, (unsigned long long)r.gtid); }
+}
+static LONG CALLBACK hww_veh(PEXCEPTION_POINTERS ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP) return EXCEPTION_CONTINUE_SEARCH;
+    CONTEXT* c = ep->ContextRecord;
+    const DWORD64 hit = c->Dr6 & 0xF;
+    if (!hit) return EXCEPTION_CONTINUE_SEARCH;
+    c->Dr6 = 0;
+    for (int i = 0; i < s_hww_n; i++) {
+        if (!(hit & (1u << i))) continue;
+        const uint32_t ea = s_hww_ea[i];
+        const uint32_t v = __builtin_bswap32(*(const uint32_t*)(vm_base + ea));
+        /* the host stack from the trapping store: E = engine exe, G = game module (+ its guest function),
+         * D = another DLL (the CRT's memcpy, ...); the first G frame is the writer */
+        static HMODULE s_exe, s_game;
+        if (!s_exe) { s_exe = GetModuleHandleA(NULL);
+                      GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                         (LPCSTR)(const void*)function_table, &s_game); }
+        char chain[400]; int co = 0; uint32_t fn = 0;
+        { CONTEXT u = *c;
+          for (int f = 0; f < 8 && u.Rip && co < 360; f++) {
+              HMODULE hm = NULL;
+              GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)u.Rip, &hm);
+              if (hm && hm == s_game) { const uint32_t g = ppu_prof_resolve_host_cached((void*)u.Rip); if (!fn) fn = g;
+                                        co += snprintf(chain + co, sizeof chain - co, " G:%08X", g); }
+              else co += snprintf(chain + co, sizeof chain - co, " %c+%llX", hm == s_exe ? 'E' : 'D',
+                                  (unsigned long long)(u.Rip - (DWORD64)(uintptr_t)hm));
+              DWORD64 ib = 0; PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(u.Rip, &ib, NULL);
+              if (!rf) { u.Rip = *(const DWORD64*)u.Rsp; u.Rsp += 8; }
+              else { PVOID hd; DWORD64 ef; RtlVirtualUnwind(UNW_FLAG_NHANDLER, ib, u.Rip, rf, &u, &hd, &ef, NULL); }
+          } }
+        unsigned n = 0; int k, nk = s_hww_nk.load();
+        for (k = 0; k < nk; k++) if (s_hww_keys[k].fn == fn && s_hww_keys[k].i == i) break;
+        if (k == nk && nk < 512) { k = s_hww_nk.fetch_add(1); if (k < 512) { s_hww_keys[k].fn = fn; s_hww_keys[k].i = (uint16_t)i; s_hww_keys[k].n = 0; } }
+        if (k < 512) n = ++s_hww_keys[k].n;
+        ppu_context* g = g_active_ctx;
+        { const unsigned j = s_hww_rn.fetch_add(1); hww_rec& r = s_hww_ring[j & 31];
+          r.ea = ea; r.v = v; r.fn = fn; r.tid = GetCurrentThreadId(); r.gtid = g ? g->thread_id : 0; }
+        if (n <= 4) {
+            fprintf(stderr, "[hwwatch] %08X <- %08X by func_%08X, thread %lu guest tid %llu lr %08X (#%u for this writer); stack:%s\n",
+                    ea, v, fn, GetCurrentThreadId(), g ? (unsigned long long)g->thread_id : 0ull, g ? (uint32_t)g->lr : 0u, n, chain);
+        }
+    }
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static void hww_thread(void)
+{
+    static DWORD armed[4096]; int na = 0;
+    DWORD64 dr7 = 0;
+    for (int i = 0; i < s_hww_n; i++) dr7 |= (1ull << (2 * i)) | (1ull << (16 + 4 * i)) | (3ull << (18 + 4 * i));   /* local enable, write, 4 bytes */
+    const DWORD self = GetCurrentThreadId(), pid = GetCurrentProcessId();
+    for (;;) {
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snap != INVALID_HANDLE_VALUE) {
+            THREADENTRY32 te; te.dwSize = sizeof te;
+            int added = 0;
+            for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
+                if (te.th32OwnerProcessID != pid || te.th32ThreadID == self) continue;
+                int seen = 0; for (int j = 0; j < na; j++) if (armed[j] == te.th32ThreadID) { seen = 1; break; }
+                if (seen || na >= 4096) continue;
+                HANDLE h = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID);
+                if (!h) continue;
+                if (SuspendThread(h) != (DWORD)-1) {   /* nothing that could take a lock while it is stopped */
+                    CONTEXT tc; memset(&tc, 0, sizeof tc); tc.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+                    if (GetThreadContext(h, &tc)) {
+                        DWORD64* dr[4] = { &tc.Dr0, &tc.Dr1, &tc.Dr2, &tc.Dr3 };
+                        for (int i = 0; i < s_hww_n; i++) *dr[i] = (DWORD64)(uintptr_t)(vm_base + s_hww_ea[i]);
+                        tc.Dr7 = dr7;
+                        if (SetThreadContext(h, &tc)) { armed[na++] = te.th32ThreadID; added++; }
+                    }
+                    ResumeThread(h);
+                }
+                CloseHandle(h);
+            }
+            CloseHandle(snap);
+            if (added) fprintf(stderr, "[hwwatch] armed %d more thread(s), %d in all\n", added, na);
+        }
+        Sleep(250);
+    }
+}
+static void hww_start(void)
+{
+    const char* e = getenv("DS_HWWATCH");
+    if (!e || !*e || !vm_base) return;
+    for (const char* p = e; *p && s_hww_n < 4; ) {
+        char* end; const unsigned long v = strtoul(p, &end, 16);
+        if (end == p) break;
+        if (v) s_hww_ea[s_hww_n++] = (uint32_t)v & ~3u;
+        p = *end ? end + 1 : end;
+    }
+    if (!s_hww_n) return;
+    AddVectoredExceptionHandler(1, hww_veh);
+    fprintf(stderr, "[hwwatch] watching %d word(s):", s_hww_n);
+    for (int i = 0; i < s_hww_n; i++) fprintf(stderr, " %08X", s_hww_ea[i]);
+    fprintf(stderr, "\n");
+    std::thread(hww_thread).detach();
+}
+/* DS_HEAPMAP=1 (Dead Souls, 2026-12-03): the game's heap manager (0x0151A230, the one behind malloc 0x10768 /
+ * free 0x107DC) as a map, polled every 20 ms. Its free (0x72D34) shows the layout: 14 heaps of 0xF0 bytes, each
+ * [+0 base, +4 end) and 5 sub-ranges of 0x30 bytes at +0x30 (same two words). Logs the whole table whenever a
+ * range changes, flags every two ranges that overlap (outside the parent/sub nesting), and names the ranges
+ * that hold DS_HEAPMAP_WATCH (default the battle crash's destinations). The battle crash: a motion's load
+ * destination is also a live object of heap 5 (0x0151A6E0); this shows whose memory that is, and when. */
+static void hm_thread(void)
+{
+    const uint32_t mgr = 0x0151A230u;
+    uint32_t prev[14][12]; memset(prev, 0, sizeof prev);
+    uint32_t watch[8]; int nw = 0;
+    { const char* e = getenv("DS_HEAPMAP_WATCH"); if (!e || !*e) e = "61AA3180,61A3E080,61A1C580,61A59800";
+      for (const char* p = e; *p && nw < 8; ) { char* end; const unsigned long v = strtoul(p, &end, 16); if (end == p) break;
+          watch[nw++] = (uint32_t)v; p = *end ? end + 1 : end; } }
+    unsigned gen = 0;
+    for (;;) {
+        uint32_t cur[14][12];
+        for (int h = 0; h < 14; h++) {
+            const uint32_t e = mgr + (uint32_t)h * 0xF0u;
+            cur[h][0] = vm_read32(e); cur[h][1] = vm_read32(e + 4);
+            for (int k = 0; k < 5; k++) { cur[h][2 + 2 * k] = vm_read32(e + 0x30u * (k + 1)); cur[h][3 + 2 * k] = vm_read32(e + 0x30u * (k + 1) + 4); }
+        }
+        if (memcmp(cur, prev, sizeof cur)) {
+            gen++;
+            struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+            fprintf(stderr, "[heapmap] #%u t=%ld.%03ld heap manager %08X changed:\n", gen, (long)ts.tv_sec, ts.tv_nsec / 1000000, mgr);
+            for (int h = 0; h < 14; h++) {
+                if (!cur[h][0] && !cur[h][1]) continue;
+                char b[700]; int o = snprintf(b, sizeof b, "[heapmap]   heap %2d (%08X) %08X..%08X%s", h, mgr + h * 0xF0u, cur[h][0], cur[h][1],
+                                              memcmp(cur[h], prev[h], sizeof cur[h]) ? " *" : "");
+                for (int k = 0; k < 5; k++) if (cur[h][2 + 2 * k] || cur[h][3 + 2 * k])
+                    o += snprintf(b + o, sizeof b - o, " | sub%d %08X..%08X", k, cur[h][2 + 2 * k], cur[h][3 + 2 * k]);
+                for (int w = 0; w < nw; w++) if (watch[w] >= cur[h][0] && watch[w] < cur[h][1])
+                    o += snprintf(b + o, sizeof b - o, " | holds %08X", watch[w]);
+                fprintf(stderr, "%s\n", b);
+            }
+            /* overlaps between different heaps' main ranges */
+            for (int a = 0; a < 14; a++) for (int c = a + 1; c < 14; c++) {
+                if (cur[a][0] >= cur[a][1] || cur[c][0] >= cur[c][1]) continue;
+                if (cur[a][0] < cur[c][1] && cur[c][0] < cur[a][1])
+                    fprintf(stderr, "[heapmap]   OVERLAP: heap %d %08X..%08X and heap %d %08X..%08X\n", a, cur[a][0], cur[a][1], c, cur[c][0], cur[c][1]);
+            }
+            memcpy(prev, cur, sizeof cur);
+        }
+        Sleep(20);
+    }
+}
+/* DS_ALLOCMAP=1 (Dead Souls, 2026-12-03): every block of the game's two allocators, live, with an automatic
+ * double-ownership alarm. The private lift wraps (tools: patch_allocmap.py) the five innermost allocator
+ * bodies -- heap alloc 0x71AA4 / 0x723D4 (heap entry, size, align), heap free 0x720D4 (heap entry, ptr), mspace
+ * alloc 0xFC32DC (mspace, a, b) and mspace free 0xFC0670 (mspace, ptr) -- and reports each call here through
+ * ps3_hle_call(0xD5A1A11C) with r3 kind, r4..r6 the arguments, r7 the result, r8 the return address, r9 the
+ * stack pointer. Kept: an interval map of live blocks (with each one's thread and a 6-deep guest call chain).
+ * Alarms: a new block that OVERLAPS a live one (both owners printed), a heap block OUTSIDE its heap's range, a
+ * free of a pointer that is not a live block. A ring of the last 256K events gives the history of any address
+ * (ds_allocmap_dump, called at the heapwatch failure); DS_ALLOCMAP_WATCH=<ea>,... prints every event touching
+ * those words as it happens. Every 10 s: live blocks and bytes per heap. */
+#include <map>
+#include <mutex>
+namespace {
+struct am_blk { uint32_t size, heap, seq, chain[6]; uint64_t tid; uint8_t kind; };
+struct am_ev  { uint32_t seq, kind, ptr, size, heap, a, b, chain[4]; uint64_t tid; };
+std::mutex s_am_mu;
+std::map<uint32_t, am_blk>* s_am_live;
+am_ev* s_am_ring; const uint32_t AM_RING = 1u << 18; uint32_t s_am_seq;
+uint32_t s_am_watch[8]; int s_am_nw;
+int s_am_on = -1; int s_am_alarms;
+struct am_ent { uint32_t ea, fn; uint64_t tid; };
+const int AM_NENT = 512; am_ent s_am_ent[AM_NENT]; int s_am_nent;
+int s_am_dangling;
+struct am_pend { uint32_t ent, off, lo, hi, seq, fn; ULONGLONG t; };
+am_pend s_am_pend[64]; int s_am_npend;
+const char* am_kind(uint32_t k) { return k == 1 ? "halloc" : k == 2 ? "halloc2" : k == 3 ? "hfree" : k == 4 ? "malloc" : k == 5 ? "mfree" : k == 6 ? "malloc1" : "?"; }
+void am_chain(uint64_t lr, uint64_t sp, uint32_t* out, int n)
+{
+    out[0] = (uint32_t)lr;
+    uint64_t f = (uint32_t)sp;
+    for (int i = 1; i < n; i++) {
+        out[i] = 0;
+        if (!f || f >= 0xF0000000u) continue;
+        const uint64_t nf = (uint32_t)vm_read64((uint32_t)f);
+        if (nf <= f || nf - f > 0x100000u) { f = 0; continue; }
+        out[i] = (uint32_t)vm_read64((uint32_t)nf + 0x10);
+        f = nf;
+    }
+}
+void am_print_blk(const char* tag, uint32_t p, const am_blk& b)
+{
+    fprintf(stderr, "[allocmap]   %s %08X..%08X (size %X) %s heap %08X seq %u tid %llu chain %08X<%08X<%08X<%08X<%08X<%08X\n", tag, p, p + b.size, b.size,
+            am_kind(b.kind), b.heap, b.seq, (unsigned long long)b.tid, b.chain[0], b.chain[1], b.chain[2], b.chain[3], b.chain[4], b.chain[5]);
+}
+void am_print_ev(const am_ev& e)
+{
+    fprintf(stderr, "[allocmap]   #%u %s %08X size %X heap %08X (args %X %X) tid %llu chain %08X<%08X<%08X<%08X\n", e.seq, am_kind(e.kind), e.ptr, e.size, e.heap,
+            e.a, e.b, (unsigned long long)e.tid, e.chain[0], e.chain[1], e.chain[2], e.chain[3]);
+}
+void am_recheck_thread(void)   /* a dangling pointer still there 1 s after the free: nobody is going to clear it */
+{
+    for (;;) {
+        Sleep(100);
+        std::lock_guard<std::mutex> g(s_am_mu);
+        const ULONGLONG now = GetTickCount64();
+        for (int i = 0; i < s_am_npend; ) {
+            am_pend& p = s_am_pend[i];
+            if (now - p.t < 1000) { i++; continue; }
+            const uint32_t v = vm_read32(p.ent + p.off);
+            fprintf(stderr, "[allocmap] DANGLING #%u after 1 s: entity %08X+%X (r3 of func_%08X) %s (%08X; freed %08X..%08X)\n", p.seq, p.ent, p.off, p.fn,
+                    v >= p.lo && v < p.hi ? "STILL points into the freed block" : "was cleared/changed", v, p.lo, p.hi);
+            if (v >= p.lo && v < p.hi) {
+                fprintf(stderr, "[allocmap]   entity %08X:", p.ent);
+                for (unsigned w = 0; w < 0x200; w += 4) fprintf(stderr, "%s%08X", (w % 32) ? " " : "\n[allocmap]     ", vm_read32(p.ent + w));
+                fprintf(stderr, "\n");
+            }
+            s_am_pend[i] = s_am_pend[--s_am_npend];
+        }
+    }
+}
+void am_report_thread(void)
+{
+    for (;;) {
+        Sleep(10000);
+        std::map<uint32_t, std::pair<uint32_t, uint64_t>> per;   /* heap -> blocks, bytes */
+        uint32_t seq;
+        { std::lock_guard<std::mutex> g(s_am_mu); seq = s_am_seq;
+          for (auto& kv : *s_am_live) { auto& x = per[kv.second.heap]; x.first++; x.second += kv.second.size; } }
+        char b[1600]; int o = snprintf(b, sizeof b, "[allocmap] %u events, %d alarm(s); live per heap:", seq, s_am_alarms);
+        for (auto& kv : per) if (o < 1500) o += snprintf(b + o, sizeof b - o, " %08X:%u/%lluK", kv.first, kv.second.first, (unsigned long long)(kv.second.second >> 10));
+        fprintf(stderr, "%s\n", b);
+    }
+}
+}  // namespace
+extern "C" uint64_t ppu_guest_call_ct(uint32_t code, uint32_t toc, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+                                      uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7);
+/* DS_LZTEST (see the call in ds_allocmap_event): the battle crash's entry through the game's decoders, offline. */
+static void ds_lztest(const char* par)
+{
+    FILE* f = fopen(par, "rb");
+    if (!f) { fprintf(stderr, "[lztest] cannot open %s\n", par); return; }
+    uint8_t sec[0x800], sec2[0x800];
+    fseek(f, 0x21800, SEEK_SET); const size_t n1 = fread(sec, 1, sizeof sec, f);
+    fseek(f, 0x31000, SEEK_SET); const size_t n2 = fread(sec2, 1, sizeof sec2, f);
+    fclose(f);
+    if (n1 != 0x800 || n2 != 0x800) { fprintf(stderr, "[lztest] short read\n"); return; }
+    const uint32_t TOC = 0x013618B8u;
+    /* the game's malloc (the loader's own call: 0x10264(size, file, line)) on this thread's heap */
+    ppu_guest_call_ct(0x00010614u, TOC, 5, 0, 0, 0, 0, 0, 0, 0);   /* push heap 5, as the loader does around its alloc */
+    const uint32_t raw = (uint32_t)ppu_guest_call_ct(0x00010264u, TOC, 0x9000, 0x01110C98u, 0x23C, 0, 0, 0, 0, 0);
+    ppu_guest_call_ct(0x0001069Cu, TOC, 0, 0, 0, 0, 0, 0, 0, 0);
+    if (!raw) { fprintf(stderr, "[lztest] malloc failed\n"); return; }
+    const uint32_t base = (raw + 0x7Fu) & ~0x7Fu;
+    auto put = [](uint32_t ea, const uint8_t* p, uint32_t n) { for (uint32_t i = 0; i < n; i++) vm_write8(ea + i, p[i]); };
+    auto fill = [](uint32_t ea, uint8_t v, uint32_t n) { for (uint32_t i = 0; i < n; i++) vm_write8(ea + i, v); };
+    const uint32_t ctxA = base, ctxB = base + 0x100, secA = base + 0x200, cpyB = base + 0xA00,
+                   dA = base + 0x1000, dB = base + 0x2000, dC = base + 0x3000, ctxD = base + 0x180, secD = base + 0x4000, dD = base + 0x5000;
+    fill(base, 0, 0x1000); fill(dA, 0xCD, 0x1000); fill(dB, 0xCD, 0x1000); fill(dC, 0xCD, 0x1000); fill(dD, 0xCD, 0x1000);
+    put(secA, sec, 0x800);                        /* the sector as the loader holds it: the entry at +0x2E7 */
+    put(cpyB, sec + 0x2E7, 0x519);               /* the entry alone, 16-aligned */
+    put(secD, sec2, 0x800);                       /* control: lightpole.gmt, sector-aligned (loads fine in the field) */
+    const uint32_t srcA = secA + 0x2E7;
+    const uint64_t rA = ppu_guest_call_ct(0x00E58208u, TOC, ctxA, dA, 0x1000, srcA, 0x519, 0, 0, 0);
+    const uint64_t rB = ppu_guest_call_ct(0x00E58208u, TOC, ctxB, dB, 0x1000, cpyB, 0x519, 0, 0, 0);
+    const uint64_t rD = ppu_guest_call_ct(0x00E58208u, TOC, ctxD, dD, 0x1000, secD, 0x800, 0, 0, 0);
+    const uint64_t rC = ppu_guest_call_ct(0x00E5801Cu, TOC, dC, 0x1000, cpyB, 0, 0, 0, 0, 0);
+    auto diff = [](uint32_t a, uint32_t b) { int n = 0; for (uint32_t i = 0; i < 0x1000; i++) n += vm_read8(a + i) != vm_read8(b + i); return n; };
+    fprintf(stderr, "[lztest] buffers at %08X (malloc %08X)\n", base, raw);
+    fprintf(stderr, "[lztest] A E58208 src %08X (unaligned, as the loader): ret %08X dst [%08X %08X] ctx [%08X %08X %08X .. +1C %08X +20 %08X +24 %08X +28 %08X], %d bytes differ from C\n",
+            srcA, (uint32_t)rA, vm_read32(dA), vm_read32(dA + 4), vm_read32(ctxA), vm_read32(ctxA + 4), vm_read32(ctxA + 8),
+            vm_read32(ctxA + 0x1C), vm_read32(ctxA + 0x20), vm_read32(ctxA + 0x24), vm_read32(ctxA + 0x28), diff(dA, dC));
+    fprintf(stderr, "[lztest] B E58208 src %08X (16-aligned copy): ret %08X dst [%08X %08X], %d bytes differ from C\n",
+            cpyB, (uint32_t)rB, vm_read32(dB), vm_read32(dB + 4), diff(dB, dC));
+    fprintf(stderr, "[lztest] C E5801C (PPU reference): ret %08X dst [%08X %08X]\n", (uint32_t)rC, vm_read32(dC), vm_read32(dC + 4));
+    fprintf(stderr, "[lztest] D E58208 lightpole (sector-aligned control): ret %08X dst [%08X %08X]\n", (uint32_t)rD, vm_read32(dD), vm_read32(dD + 4));
+}
+
+extern "C" void ds_allocmap_event(ppu_context* ctx)
+{
+    if (s_am_on < 0) {
+        const char* e = getenv("DS_ALLOCMAP"); s_am_on = e && *e == '1';
+        if (s_am_on) {
+            s_am_live = new std::map<uint32_t, am_blk>();
+            s_am_ring = (am_ev*)calloc(AM_RING, sizeof(am_ev));
+            const char* w = getenv("DS_ALLOCMAP_WATCH");
+            for (const char* p = w ? w : ""; *p && s_am_nw < 8; ) { char* end; const unsigned long v = strtoul(p, &end, 16); if (end == p) break;
+                s_am_watch[s_am_nw++] = (uint32_t)v; p = *end ? end + 1 : end; }
+            fprintf(stderr, "[allocmap] on (%d watch word(s))\n", s_am_nw);
+            std::thread(am_report_thread).detach();
+            std::thread(am_recheck_thread).detach();
+        }
+    }
+    if (!s_am_on || !s_am_ring) return;
+    /* the mspace's own frees of chunk pieces (memalign trimming, realloc) are internal: only free() (FC3B74) is a block's end */
+    if ((uint32_t)ctx->gpr[3] == 5 && (uint32_t)ctx->gpr[8] != 0x00FC3B8Cu) return;
+    /* malloc called by the mspace itself (memalign gets its chunk through it): only outside callers make a block */
+    if ((uint32_t)ctx->gpr[3] == 6 && (uint32_t)ctx->gpr[8] >= 0x00FC0000u && (uint32_t)ctx->gpr[8] < 0x00FC3B00u) return;
+    const uint32_t kind = (uint32_t)ctx->gpr[3], a3 = (uint32_t)ctx->gpr[4], a4 = (uint32_t)ctx->gpr[5], a5 = (uint32_t)ctx->gpr[6];
+    const uint32_t res = (uint32_t)ctx->gpr[7];
+    const uint64_t tid = ctx->thread_id;
+    uint32_t chain[6]; am_chain(ctx->gpr[8], ctx->gpr[9], chain, 6);
+    if (kind == 8 || kind == 9) {   /* probes: res = the function, a3 = its entry r3 */
+        static uint32_t s_mgr[16]; static int s_nmgr; static std::atomic<int> s_np{0};
+        auto find_in = [](uint32_t m, uint32_t off_base, uint32_t off_cnt, uint32_t y) -> int {
+            if (!m) return -2;
+            const uint32_t b = vm_read32(m + off_base), n = vm_read32(m + off_cnt);
+            if (n > 4096) return -3;
+            for (uint32_t i = 0; i < n; i++) if (vm_read32(b + 4 * i) == y) return (int)i;
+            return -1;
+        };
+        /* the steps around it: E54A08 (id, callback, slot, 3) starts the decompression of a read entry; 6A174 (read done,
+         * state 8 -> 10) and 6A1A8 (decompressed, 12 -> 13) are its callbacks (r4 status, r5 slot); E53CA8 (id) is
+         * what state 8 calls when it does not wait for the read callback. Each line: thread, slot state, the
+         * destination's first bytes (a loaded file's magic) and the 0x800 header buffer's. */
+        /* the SLLZ decompressor (E5801C: dst r3, capacity r4, src r5; returns 0 or 0x80004005) and its callers:
+         * enter with the arguments, the source's first 16 bytes and the call chain; leave with the result and the
+         * destination's first 8 bytes. Which decompressions run for an entry packed mid-sector. */
+        if (res == 0x00E5801Cu || res == 0x00E669C0u || res == 0x00E6561Cu || res == 0x00E65DF4u || res == 0x00E65EC0u || res == 0x00E66114u) {
+            static thread_local uint32_t t_dst[8]; static thread_local int t_depth; static std::atomic<int> s_n3{0};
+            /* E669C0 / E65EC0 poll many times a frame: not printed; E5801C only for small outputs (the failing entries are 0x1000) */
+            if (res == 0x00E669C0u || res == 0x00E65EC0u) return;
+            if (res == 0x00E5801Cu && kind == 8 && a4 > 0x2000u) { t_dst[t_depth < 8 ? t_depth : 7] = 0; t_depth++; return; }
+            if (res == 0x00E5801Cu && kind == 9 && !t_dst[t_depth > 0 ? (t_depth - 1 < 8 ? t_depth - 1 : 7) : 0]) { if (t_depth > 0) t_depth--; return; }
+            if (s_n3.load() > 200000) return;
+            s_n3++;
+            if (kind == 8) {
+                const int dp = t_depth < 8 ? t_depth : 7; t_dst[dp] = a3; t_depth++;
+                const uint32_t src = (uint32_t)ctx->gpr[6];
+                char b[400]; int o = snprintf(b, sizeof b, "[sllz] enter %08X tid %llu r3 %08X r4 %08X r5 %08X", res, (unsigned long long)tid, a3, a4, src);
+                if (src >= 0x10000u && src < 0xE0000000u)
+                    o += snprintf(b + o, sizeof b - o, " src[%08X %08X %08X %08X]", vm_read32(src), vm_read32(src + 4), vm_read32(src + 8), vm_read32(src + 12));
+                o += snprintf(b + o, sizeof b - o, " chain");
+                for (int i = 0; i < 6 && chain[i]; i++) o += snprintf(b + o, sizeof b - o, " %08X", chain[i]);
+                fprintf(stderr, "%s\n", b);
+            } else {
+                if (t_depth > 0) t_depth--;
+                const uint32_t d = t_dst[t_depth < 8 ? t_depth : 7];
+                fprintf(stderr, "[sllz] leave %08X tid %llu -> %08X dst %08X [%08X %08X]\n", res, (unsigned long long)tid, a4, d,
+                        (d >= 0x10000u && d < 0xE0000000u) ? vm_read32(d) : 0, (d >= 0x10000u && d < 0xE0000000u) ? vm_read32(d + 4) : 0);
+            }
+            return;
+        }
+        if (res == 0x00E54A08u || res == 0x0006A174u || res == 0x0006A1A8u || res == 0x00E53CA8u) {
+            static thread_local uint32_t t_sl[4]; static std::atomic<int> s_n2{0};
+            const int fi = res == 0x00E54A08u ? 0 : res == 0x0006A174u ? 1 : res == 0x0006A1A8u ? 2 : 3;
+            if (kind == 8) t_sl[fi] = fi == 3 ? 0 : a5;
+            const uint32_t sl = t_sl[fi];
+            if (s_n2.load() > 60000) return;
+            s_n2++;
+            const char* nm[4] = {"decomp E54A08", "cb-read 6A174", "cb-dec 6A1A8", "wait E53CA8"};
+            char b[300]; int o = snprintf(b, sizeof b, "[ldr2] %s %s tid %llu lr %08X r3 %08X r4 %08X", kind == 8 ? "enter" : "leave", nm[fi],
+                                          (unsigned long long)tid, (uint32_t)ctx->gpr[8], a3, kind == 8 ? a4 : 0);
+            if (sl >= 0x10000u && sl < 0xE0000000u) {
+                const uint32_t d = vm_read32(sl + 0x20);
+                o += snprintf(b + o, sizeof b - o, " | slot %08X state %u id %08X +C %08X dest %08X", sl, vm_read32(sl), vm_read32(sl + 4), vm_read32(sl + 0xC), d);
+                if (d >= 0x10000u && d < 0xE0000000u) o += snprintf(b + o, sizeof b - o, " [%08X %08X]", vm_read32(d), vm_read32(d + 4));
+            }
+            snprintf(b + o, sizeof b - o, " | hdrbuf [%08X %08X]", vm_read32(0x01618948u), vm_read32(0x0161894Cu));
+            fprintf(stderr, "%s\n", b);
+            return;
+        }
+        /* DS_LZTEST=<battlestart.par>: once, on the main thread after the first entry loads, decompress the battle's
+         * failing entry (e_zom_arrange_dead_atk_01_st.gmt, SLLZ 0x50E bytes at file 0x21AE7, packed 0x2E7 into its
+         * 0x800 sector) through the game's own entry decoder E58208 (dst 16-aligned: the pxd_lz_decoder SPU task)
+         * (A) from the sector buffer as the loader passes it (source unaligned) and (B) from a 16-aligned copy, and
+         * (C) through the PPU decoder E5801C as the reference; then compare. */
+        if (res == 0x00068EDCu && kind == 9 && tid == 1) {
+            static int s_done = 0;
+            const char* lt = getenv("DS_LZTEST");
+            static int s_seen = 0;
+            static std::chrono::steady_clock::time_point s_t0 = std::chrono::steady_clock::now(); (void)s_seen;
+            if (lt && *lt && !s_done && std::chrono::steady_clock::now() - s_t0 > std::chrono::seconds(atoi(lt + strlen(lt) - 1) > 0 ? 20 : 20)) {
+                s_done = 1;
+                ds_lztest(lt);
+            }
+        }
+        if (res == 0x00068EDCu) {   /* the PAR-entry load state machine: one step of slot r4 of manager r3 */
+            static thread_local uint32_t t_slot, t_before[12];
+            static std::atomic<int> s_nl{0};
+            if (kind == 8) {
+                t_slot = vm_read32(a3 + 0xC) + 0x130u * (a4 & 0xFFFFu);
+                for (int i = 0; i < 12; i++) t_before[i] = vm_read32(t_slot + 4 * i);
+                return;
+            }
+            const uint32_t sl = t_slot; uint32_t after[12];
+            for (int i = 0; i < 12; i++) after[i] = vm_read32(sl + 4 * i);
+            if (!memcmp(after, t_before, sizeof after) || s_nl.load() > 60000) return;
+            s_nl++;
+            char b[600]; int o = snprintf(b, sizeof b, "[ldr] slot %08X state %u -> %u |", sl, t_before[0], after[0]);
+            for (int i = 1; i < 12; i++) o += snprintf(b + o, sizeof b - o, after[i] != t_before[i] ? " %08X>%08X" : " %08X", after[i] != t_before[i] ? t_before[i] : after[i], after[i]);
+            /* loaded (13): the destination's first bytes, the file's magic when it really arrived */
+            if (after[0] == 13 && after[8] >= 0x10000u && after[8] < 0xE0000000u)
+                o += snprintf(b + o, sizeof b - o, " | dest [%08X %08X]", vm_read32(after[8]), vm_read32(after[8] + 4));
+            /* the first printable run in the slot: the file it is for */
+            o += snprintf(b + o, sizeof b - o, " | ");
+            for (uint32_t q = 0x10; q < 0x130 && o < 590; q++) {
+                const uint8_t ch = vm_base[sl + q];
+                if (ch >= 0x20 && ch < 0x7F && vm_base[sl + q + 1] >= 0x20 && vm_base[sl + q + 1] < 0x7F && vm_base[sl + q + 2] >= 0x20 && vm_base[sl + q + 2] < 0x7F) {
+                    o += snprintf(b + o, sizeof b - o, "+%X:", q);
+                    while (q < 0x130 && vm_base[sl + q] >= 0x20 && vm_base[sl + q] < 0x7F && o < 590) b[o++] = (char)vm_base[sl + q++];
+                    b[o] = 0;
+                    break;
+                }
+            }
+            fprintf(stderr, "%s\n", b);
+            return;
+        }
+        if (res == 0x00C70D90u) {   /* mt_task_thread's manager update: remember each manager it walks */
+            if (kind != 8) return;
+            std::lock_guard<std::mutex> g(s_am_mu);
+            for (int i = 0; i < s_nmgr; i++) if (s_mgr[i] == a3) return;
+            if (s_nmgr < 16) s_mgr[s_nmgr++] = a3;
+            fprintf(stderr, "[cloth] func_00C70D90 (tid %llu) walks manager %08X: list +FC %08X x%u, list +904 %08X x%u\n", (unsigned long long)tid, a3,
+                    vm_read32(a3 + 0xFC), vm_read32(a3 + 0x100), vm_read32(a3 + 0x904), vm_read32(a3 + 0x908));
+            return;
+        }
+        if (s_np.fetch_add(1) >= 400) return;
+        const uint32_t G = vm_read32(0x014EC864u), M = G ? vm_read32(G + 0x234u) : 0;
+        char b[700]; int o = snprintf(b, sizeof b, "[cloth] %s func_%08X(%08X) tid %llu lr %08X: G %08X M %08X, in M+FC %d, in M+904 %d; walked managers:",
+                                      kind == 8 ? "enter" : "leave", res, a3, (unsigned long long)tid, chain[0], G, M,
+                                      find_in(M, 0xFC, 0x100, a3), find_in(M, 0x904, 0x908, a3));
+        { std::lock_guard<std::mutex> g(s_am_mu);
+          for (int i = 0; i < s_nmgr && o < 640; i++) o += snprintf(b + o, sizeof b - o, " %08X:FC %d/904 %d", s_mgr[i], find_in(s_mgr[i], 0xFC, 0x100, a3), find_in(s_mgr[i], 0x904, 0x908, a3)); }
+        fprintf(stderr, "%s\n", b);
+        return;
+    }
+    if (kind == 7) {   /* pointer check before a function's body: r3 (a3), r4 (a4), r5 (a5); res = the function */
+        static thread_local uint32_t t_last[8][2];   /* per thread: the last (function, r3) of each checked function */
+        for (int k = 0; k < 8; k++) if (!t_last[k][0] || t_last[k][0] == res) { t_last[k][0] = res; t_last[k][1] = a3; break; }
+        /* remember every distinct r3 the checked functions get (the entities): a free scans them for dangling pointers */
+        if (a3 >= 0x00010000u && a3 < 0xE0000000u) {
+            std::lock_guard<std::mutex> g(s_am_mu);
+            int k = 0; for (; k < s_am_nent; k++) if (s_am_ent[k].ea == a3 && s_am_ent[k].fn == res) break;
+            if (k == s_am_nent && s_am_nent < AM_NENT) { s_am_ent[k].ea = a3; s_am_ent[k].fn = res; s_am_ent[k].tid = tid; s_am_nent++; }
+        }
+        static std::atomic<int> s_stale{0};
+        if (s_stale.load() >= 40) return;
+        const uint32_t vals[3] = { a3, a4, a5 };
+        std::lock_guard<std::mutex> g(s_am_mu);
+        for (int r = 0; r < 3; r++) {
+            const uint32_t v = vals[r];
+            if (v < 0x60000000u || v >= 0x68000000u) continue;   /* the heaps of 0x0151A230 */
+            auto it = s_am_live->upper_bound(v);
+            if (it != s_am_live->begin() && std::prev(it)->first + std::prev(it)->second.size > v) continue;   /* live */
+            /* not in a live block: the last event that covered it */
+            const am_ev* last = nullptr;
+            const uint32_t first = s_am_seq > AM_RING ? s_am_seq - AM_RING + 1 : 1;
+            for (uint32_t s = s_am_seq; s >= first && s; s--) {
+                const am_ev& e = s_am_ring[s & (AM_RING - 1)];
+                if (e.seq == s && e.ptr && v >= e.ptr && v < e.ptr + (e.size ? e.size : 1)) { last = &e; break; }
+            }
+            if (!last) continue;   /* never a block we saw: a static or a sub-allocator's memory, not ours to judge */
+            if (s_stale.fetch_add(1) >= 40) return;
+            fprintf(stderr, "[allocmap] STALE: func_%08X got r%d=%08X, which is in no live block (tid %llu, chain %08X<%08X<%08X<%08X<%08X<%08X); last event on it:\n",
+                    res, 3 + r, v, (unsigned long long)tid, chain[0], chain[1], chain[2], chain[3], chain[4], chain[5]);
+            am_print_ev(*last);
+            char b[400]; int o = snprintf(b, sizeof b, "[allocmap]   this thread's last args:");
+            for (int k = 0; k < 8 && t_last[k][0]; k++) o += snprintf(b + o, sizeof b - o, " func_%08X(r3=%08X)", t_last[k][0], t_last[k][1]);
+            fprintf(stderr, "%s\n", b);
+            for (int k = 0; k < 8 && t_last[k][0]; k++) {
+                const uint32_t q = t_last[k][1];
+                if (q < 0x00010000u || q >= 0xE0000000u) continue;
+                fprintf(stderr, "[allocmap]   func_%08X r3 %08X:", t_last[k][0], q);
+                for (unsigned w = 0; w < 0x100; w += 4) fprintf(stderr, "%s%08X", (w % 32) ? " " : "\n[allocmap]     ", vm_read32(q + w));
+                fprintf(stderr, "\n");
+            }
+        }
+        return;
+    }
+    uint32_t ptr = 0, size = 0;
+    const bool is_alloc = kind == 1 || kind == 2 || kind == 4 || kind == 6;
+    if (kind == 1 || kind == 2) { ptr = res; size = a4; }
+    else if (kind == 4) { ptr = res; size = a5 ? a5 : a4; }   /* mspace memalign(msp, align, size) */
+    else if (kind == 6) { ptr = res; size = a4; }               /* mspace malloc(msp, size) */
+    else if (kind == 3 || kind == 5) ptr = a4;
+    else return;
+    std::lock_guard<std::mutex> g(s_am_mu);
+    const uint32_t seq = ++s_am_seq;
+    am_ev& ev = s_am_ring[seq & (AM_RING - 1)];
+    ev.seq = seq; ev.kind = kind; ev.ptr = ptr; ev.heap = a3; ev.a = a4; ev.b = a5; ev.tid = tid; memcpy(ev.chain, chain, sizeof ev.chain);
+    ev.size = size;
+    bool watched = false;
+    if (is_alloc) {
+        if (ptr < 0x00100000u) return;   /* 0x7216C also answers "would it fit?" (0x723B8): 0/1, not a block */
+        /* overlap with any live block? */
+        auto it = s_am_live->upper_bound(ptr);
+        if (it != s_am_live->begin()) { auto pv = std::prev(it); if (pv->first + pv->second.size > ptr) it = pv; }
+        /* a heap's arena carved out of another heap's block (heap 7's sub1 lives in a heap-7 block): nesting, not two owners */
+        const uint32_t hlo = (kind == 1 || kind == 2) ? vm_read32(a3) : 0, hhi = (kind == 1 || kind == 2) ? vm_read32(a3 + 4) : 0;
+        for (; it != s_am_live->end() && it->first < ptr + (size ? size : 1); ++it) {
+            if (hlo < hhi && it->first <= hlo && it->first + it->second.size >= hhi) continue;
+            if (s_am_alarms++ < 400) {
+                fprintf(stderr, "[allocmap] OVERLAP #%u: new %s %08X..%08X (size %X, heap %08X, tid %llu, chain %08X<%08X<%08X<%08X<%08X<%08X) overlaps a live block:\n",
+                        seq, am_kind(kind), ptr, ptr + size, size, a3, (unsigned long long)tid, chain[0], chain[1], chain[2], chain[3], chain[4], chain[5]);
+                am_print_blk("live", it->first, it->second);
+            }
+        }
+        if ((kind == 1 || kind == 2) && a3 >= 0x0151A230u && a3 < 0x0151A230u + 14u * 0xF0u) {
+            const uint32_t lo = vm_read32(a3), hi = vm_read32(a3 + 4);
+            if (!(ptr >= lo && ptr + size <= hi) && s_am_alarms++ < 400)
+                fprintf(stderr, "[allocmap] OUTSIDE #%u: %s %08X..%08X is outside its heap %08X (%08X..%08X), chain %08X<%08X<%08X<%08X\n",
+                        seq, am_kind(kind), ptr, ptr + size, a3, lo, hi, chain[0], chain[1], chain[2], chain[3]);
+        }
+        am_blk b; b.size = size; b.heap = a3; b.seq = seq; memcpy(b.chain, chain, sizeof b.chain); b.tid = tid; b.kind = (uint8_t)kind;
+        (*s_am_live)[ptr] = b;
+    } else {
+        auto it = s_am_live->find(ptr);
+        if (it == s_am_live->end()) {
+            if (ptr && s_am_alarms++ < 400)
+                fprintf(stderr, "[allocmap] UNKNOWN FREE #%u: %s %08X (heap %08X, tid %llu, chain %08X<%08X<%08X<%08X) is not a live block\n",
+                        seq, am_kind(kind), ptr, a3, (unsigned long long)tid, chain[0], chain[1], chain[2], chain[3]);
+        } else {
+            ev.size = it->second.size; s_am_live->erase(it);
+            /* a freed block still pointed to by an entity the checked (worker) functions handle: who keeps it */
+            const uint32_t fsz = ev.size;
+            if (fsz >= 0x1000u && s_am_dangling < 200) {
+                for (int k = 0; k < s_am_nent; k++) {
+                    const uint32_t e = s_am_ent[k].ea;
+                    if (e >= ptr && e < ptr + fsz) continue;   /* the entity is the block itself */
+                    if (e >= 0x60000000u && e < 0x68000000u) {   /* a heap entity: only if it is still live */
+                        auto jt = s_am_live->upper_bound(e);
+                        if (jt == s_am_live->begin() || std::prev(jt)->first + std::prev(jt)->second.size <= e) continue;
+                    }
+                    for (uint32_t w = 0; w < 0x800u; w += 4) {
+                        const uint32_t v = vm_read32(e + w);
+                        if (v >= ptr && v < ptr + fsz && s_am_dangling++ < 200)
+                            fprintf(stderr, "[allocmap] DANGLING #%u: freed %08X..%08X (%s, tid %llu, chain %08X<%08X<%08X<%08X<%08X<%08X) is still pointed to by "
+                                            "entity %08X+%X (= %08X), an r3 of func_%08X on tid %llu\n",
+                                    seq, ptr, ptr + fsz, am_kind(kind), (unsigned long long)tid, chain[0], chain[1], chain[2], chain[3], chain[4], chain[5],
+                                    e, w, v, s_am_ent[k].fn, (unsigned long long)s_am_ent[k].tid);
+                        if (v >= ptr && v < ptr + fsz && s_am_npend < 64)
+                            s_am_pend[s_am_npend++] = am_pend{ e, w, ptr, ptr + fsz, seq, s_am_ent[k].fn, GetTickCount64() };
+                    }
+                }
+            }
+        }
+    }
+    for (int w = 0; w < s_am_nw; w++) if (s_am_watch[w] >= ptr && s_am_watch[w] < ptr + (ev.size ? ev.size : 1)) watched = true;
+    if (watched) { fprintf(stderr, "[allocmap] watch:\n"); am_print_ev(ev); }
+}
+/* Who owns ea now, and every event in the ring that touched it (oldest first). */
+extern "C" void ds_allocmap_dump(uint32_t ea)
+{
+    if (s_am_on != 1 || !s_am_ring) return;
+    std::lock_guard<std::mutex> g(s_am_mu);
+    fprintf(stderr, "[allocmap] history of %08X (event %u now):\n", ea, s_am_seq);
+    auto it = s_am_live->upper_bound(ea);
+    if (it != s_am_live->begin() && std::prev(it)->first + std::prev(it)->second.size > ea) am_print_blk("owner now", std::prev(it)->first, std::prev(it)->second);
+    else fprintf(stderr, "[allocmap]   no live block holds it\n");
+    const uint32_t first = s_am_seq > AM_RING ? s_am_seq - AM_RING + 1 : 1;
+    int n = 0;
+    for (uint32_t s = first; s <= s_am_seq; s++) {
+        const am_ev& e = s_am_ring[s & (AM_RING - 1)];
+        if (e.seq == s && e.ptr && ea >= e.ptr && ea < e.ptr + (e.size ? e.size : 1)) n++;
+    }
+    int k = 0;   /* print the last 64 */
+    for (uint32_t s = first; s <= s_am_seq; s++) {
+        const am_ev& e = s_am_ring[s & (AM_RING - 1)];
+        if (e.seq == s && e.ptr && ea >= e.ptr && ea < e.ptr + (e.size ? e.size : 1)) { if (k++ >= n - 64) am_print_ev(e); }
+    }
+    fprintf(stderr, "[allocmap]   %d event(s) touched it (the last 64 shown)\n", n);
+}
+static void hw_start(void)
+{
+    hww_start();
+    { const char* e = getenv("DS_HEAPMAP"); if (e && *e == '1') std::thread(hm_thread).detach(); }
+    const char* e = getenv("DS_HEAPWATCH");
+    if (!e || *e != '1') return;
+    s_hw_map = (hw_blk*)calloc((size_t)1 << HW_MAP_BITS, sizeof(hw_blk));
+    if (!s_hw_map) return;
+    std::thread(hw_thread).detach();
+}
+
 /* Bridge the lifter-emitted function_table[] (declared in ppu_recomp.h) into the
  * address->function hash map. The host boot harness calls this once at startup. */
 extern "C" void inf2_dlogic_install(void);   /* libs/game/inf2_dlogic.c */
@@ -3034,6 +4060,7 @@ extern "C" void ppu_recomp_register(void)
     /* Track D (libs/game/inf2_dlogic.c): the title's main-thread logic redone natively, through the lift's
      * hook slots (PS3_D=0: none set). Also keeps that file in the link (the engine is a static library). */
     inf2_dlogic_install();
+    hw_start();   /* DS_HEAPWATCH=1 */
     /* Override the mis-lifted optimized memmove with a correct native one. */
     if (getenv("YDKJ_MEMFIX")) {
         ppu_register_function(0x0036FA74u, ydkj_memmove_0036FA74);

@@ -768,6 +768,10 @@ static void vk_pa_cfg_read(void)
     e = getenv("PS3RECOMP_VK_PIPE_THREADS");
     u32 n = (e && *e) ? (u32)atoi(e) : vk_pa_cpus() / 4u;
     if (!(e && *e) && n > 4u) n = 4u;
+    /* the launcher's shader step (PS3RECOMP_VK_PREWARM_ONLY): nobody plays, so the prewarm gets
+     * every CPU but two (the game keeps running at its title screen meanwhile) */
+    { const char* po = getenv("PS3RECOMP_VK_PREWARM_ONLY");
+      if (po && *po == '1' && !(e && *e)) { n = vk_pa_cpus() > 3u ? vk_pa_cpus() - 2u : 1u; s_pa.prewarm = s_pa.recipes; } }
     if (n < 1u) n = 1u;
     if (n > VK_PA_MAX_THREADS) n = VK_PA_MAX_THREADS;
     s_pa.nthreads = n;
@@ -780,6 +784,7 @@ static int vk_pa_xlate_on(void)
 }
 
 static void vk_pa_atexit(void);
+static void vk_pw_only_start(void);
 /* At the first engine pipeline (the device, layouts and render state are up). */
 static void vk_pa_start(void)
 {
@@ -834,6 +839,7 @@ static void vk_pa_start(void)
 #endif
     }
     if (!s_pa.atexit_set) { s_pa.atexit_set = 1; atexit(vk_pa_atexit); }
+    vk_pw_only_start();
     VK_LOG("pipelines: %d worker(s) (PS3RECOMP_VK_PIPE_THREADS); async %s (PS3RECOMP_VK_PIPE_ASYNC=%d, wait "
            "budget %llu us/frame, translations %s); prewarm %s (%u recipes)\n",
            s_pa.nrun, s_pa.mode ? "on" : "off", s_pa.mode, (unsigned long long)(s_pa.wait_ns / 1000u),
@@ -1177,6 +1183,87 @@ static void vk_pa_atexit(void)
 {
     vk_pa_join(500);
     vk_pw_save();
+}
+
+/* ---- the launcher's shader step ----
+ * PS3RECOMP_VK_PREWARM_ONLY=1 (with PS3RECOMP_VK_WINDOW=0): the game boots without a window, the
+ * prewarm builds every recipe (the seed's included) on all CPUs but two, and the process saves
+ * pipelines.bin + pipelines.rcp and ends. PS3RECOMP_VK_PREWARM_PROGRESS=<file>: "<done> <total>
+ * <state>" rewritten every 250 ms (state 0 building, 1 finished, 2 stopped); <file>.stop existing
+ * stops it early, keeping what was built. */
+static const char* s_pwo_file;
+static void vk_pwo_write(unsigned long long done, u32 total, int state)
+{
+    if (!s_pwo_file) return;
+    FILE* f = fopen(s_pwo_file, "w");
+    if (!f) return;
+    fprintf(f, "%llu %u %d\n", done, total, state);
+    fclose(f);
+}
+static int vk_pwo_stop_asked(void)
+{
+    if (!s_pwo_file) return 0;
+    char p[1024];
+    snprintf(p, sizeof p, "%s.stop", s_pwo_file);
+    FILE* f = fopen(p, "rb");
+    if (!f) return 0;
+    fclose(f);
+    return 1;
+}
+#ifdef _WIN32
+static DWORD WINAPI vk_pwo_thread(LPVOID arg)
+#else
+static void* vk_pwo_thread(void* arg)
+#endif
+{
+    (void)arg;
+    int stopped = 0;
+    for (;;) {
+        const unsigned long long d = __atomic_load_n(&s_pw.built, __ATOMIC_RELAXED) +
+            __atomic_load_n(&s_pw.failed, __ATOMIC_RELAXED) + __atomic_load_n(&s_pw.missing, __ATOMIC_RELAXED);
+        vk_pa_lock();
+        const int done = s_pw.done || (s_pw.next >= s_pw.npw && s_pw.busy == 0);
+        if (!done && vk_pwo_stop_asked()) { s_pw.next = s_pw.npw; stopped = 1; }   /* no new entry starts */
+        vk_pa_unlock();
+        if (done) break;
+        vk_pwo_write(d, s_pw.npw, 0);
+#ifdef _WIN32
+        Sleep(250);
+#else
+        usleep(250000);
+#endif
+    }
+    vk_pa_join(30000);                                    /* the workers out of the driver */
+    vk_sc_save_wait();
+    vk_sc_save_pipelines(2);                              /* pipelines.bin, then pipelines.rcp */
+    const unsigned long long d = s_pw.built + s_pw.failed + s_pw.missing;
+    VK_LOG("pipelines: shader step %s: %llu of %u recipes (%llu built, %llu failed, %llu without their shaders) "
+           "in %.1f s; exiting\n", stopped ? "stopped" : "finished", d, s_pw.npw, s_pw.built, s_pw.failed,
+           s_pw.missing, (double)(ps3_ft_now() - s_pw.t0) / 1e9);
+    vk_pwo_write(d, s_pw.npw, stopped ? 2 : 1);
+    fflush(NULL);
+#ifdef _WIN32
+    TerminateProcess(GetCurrentProcess(), 0);             /* the game's own exit paths are not for this */
+    return 0;
+#else
+    _exit(0);
+    return NULL;
+#endif
+}
+static void vk_pw_only_start(void)
+{
+    const char* e = getenv("PS3RECOMP_VK_PREWARM_ONLY");
+    if (!(e && *e == '1')) return;
+    s_pwo_file = getenv("PS3RECOMP_VK_PREWARM_PROGRESS");
+    if (s_pwo_file && !*s_pwo_file) s_pwo_file = NULL;
+    VK_LOG("pipelines: shader step (PS3RECOMP_VK_PREWARM_ONLY): %u recipes on %d worker(s)\n", s_pw.npw, s_pa.nrun);
+#ifdef _WIN32
+    HANDLE h = CreateThread(NULL, 0, vk_pwo_thread, NULL, 0, NULL);
+    if (h) CloseHandle(h);
+#else
+    pthread_t t;
+    if (pthread_create(&t, NULL, vk_pwo_thread, NULL) == 0) pthread_detach(t);
+#endif
 }
 /* Clean shutdown, before anything the workers use goes (vk_eng_shutdown,
  * vk_sc_close): the workers stopped, their translations stored, the prewarm's

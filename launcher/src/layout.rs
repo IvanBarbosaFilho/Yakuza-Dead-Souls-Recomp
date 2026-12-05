@@ -3,7 +3,7 @@
 //! Development (no KZ_APPDIR): the kenzan-lle checkout; Play runs run.sh, which enters the
 //! game's nix-shell. Bundle (the AppImage's AppRun sets KZ_APPDIR): the port's files are read-only
 //! under $KZ_APPDIR/usr; the player's (kenzan.ini, the installed game, saves, logs, caches) live in
-//! $XDG_DATA_HOME/kenzan-port; Play starts KenzanRecomp itself, through the bundle's own dynamic
+//! $XDG_DATA_HOME/deadsouls-port; Play starts KenzanRecomp itself, through the bundle's own dynamic
 //! loader and libraries (KZ_LDSO / KZ_LIBPATH), with the environment run.sh would have set.
 
 use std::fs;
@@ -21,6 +21,37 @@ pub struct Layout {
     pub exe: PathBuf,
     /// Folder with libInfamous2Game{,_60,_120}.so and EBOOT_{60,120}.elf.
     pub modules: PathBuf,
+}
+
+/// (2026-12-04) The player's folder was `kenzan-port`, the Kenzan port's own: with both ports installed they
+/// shared the game, saves, settings and logs. Now `deadsouls-port`; a `kenzan-port` that holds Dead Souls
+/// (its game is BLUS30826) moves there once, with the in-game menu's settings. One that holds Kenzan stays.
+#[cfg(not(windows))]
+fn migrate_data(share: &Path) -> PathBuf {
+    let new = share.join("deadsouls-port");
+    let old = share.join("kenzan-port");
+    if new.exists() || !old.is_dir() {
+        return new;
+    }
+    let sfo = crate::import::game_dir(&old).join("PS3_GAME/PARAM.SFO");
+    let ours = fs::read(&sfo).map(|b| b.windows(9).any(|w| w == b"BLUS30826")).unwrap_or(false);
+    if ours && fs::rename(&old, &new).is_ok() {
+        let _ = fs::remove_file(new.join(".shortcut-made"));   // the menu entry made again, under the new name
+        let cfg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+        if let Some(cfg) = cfg {
+            let (from, to) = (cfg.join("kenzan-port/settings.ini"), cfg.join("deadsouls-port/settings.ini"));
+            if from.is_file() && !to.exists() && fs::create_dir_all(cfg.join("deadsouls-port")).is_ok() {
+                let _ = fs::copy(&from, &to);
+            }
+        }
+    }
+    new
+}
+#[cfg(windows)]
+#[allow(dead_code)]
+fn migrate_data(share: &Path) -> PathBuf {
+    share.join("deadsouls-port")
 }
 
 impl Layout {
@@ -50,8 +81,8 @@ impl Layout {
             let data = std::env::var("XDG_DATA_HOME")
                 .map(PathBuf::from)
                 .or_else(|_| std::env::var("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-                .unwrap_or_else(|_| PathBuf::from("."))
-                .join("kenzan-port");
+                .unwrap_or_else(|_| PathBuf::from("."));
+            let data = migrate_data(&data);
             let _ = fs::create_dir_all(data.join("work"));
             return Layout {
                 exe: app.join("usr/bin/KenzanRecomp"),
@@ -124,6 +155,12 @@ impl Layout {
 
     /// The command that plays the game with `env` (the launcher's settings) applied.
     pub fn play_command(&self, fps: &str, env: &[(String, String)]) -> Result<Command, String> {
+        self.game_command(fps, env, "last_run")
+    }
+
+    /// The game's command line with its logs in logs/<log>_{out,err}.txt (the shader step keeps the
+    /// player's last_run_* logs).
+    pub fn game_command(&self, fps: &str, env: &[(String, String)], log: &str) -> Result<Command, String> {
         let lang = crate::lang::get(&self.data);
         // English over the untouched game: the translation layer (engine ppu_fs_loose_mods.h)
         let tr = crate::lang::translation_dir(&self.data);
@@ -156,10 +193,10 @@ impl Layout {
             .map(PathBuf::from)
             .or_else(|_| std::env::var("HOME").map(|h| PathBuf::from(h).join(".cache")))
             .unwrap_or_else(|_| w.join("cache"))
-            .join("kenzan-port/spirv");
+            .join("deadsouls-port/spirv");
         let _ = fs::create_dir_all(&cache);
-        let out = fs::File::create(w.join("logs/last_run_out.txt")).map_err(|e| e.to_string())?;
-        let err = fs::File::create(w.join("logs/last_run_err.txt")).map_err(|e| e.to_string())?;
+        let out = fs::File::create(w.join(format!("logs/{log}_out.txt"))).map_err(|e| e.to_string())?;
+        let err = fs::File::create(w.join(format!("logs/{log}_err.txt"))).map_err(|e| e.to_string())?;
         #[cfg(windows)]
         let mut cmd = {
             use std::os::windows::process::CommandExt;

@@ -1215,7 +1215,7 @@ static std::map<std::string, Saved> state_read(std::vector<std::string>* zip_dir
 static void state_write_locked()
 {
     if (g.state_path.empty()) return;
-    std::string out = "# inFAMOUS 2 port: the game mods the menu turned off, the options picked and the mods\n"
+    std::string out = "# Yakuza: Dead Souls port: the game mods the menu turned off, the options picked and the mods\n"
                       "# put first (F2 > Mods). A mod not listed here is on, with its default options, in\n"
                       "# folder order.\n";
     for (const Mod& m : g.list) {
@@ -1670,12 +1670,12 @@ static std::string settings_dir()
 {
 #ifdef _WIN32
     const char* a = getenv("APPDATA");
-    return a && *a ? join(slashes(a), "kenzan-port") : std::string();
+    return a && *a ? join(slashes(a), "deadsouls-port") : std::string();
 #else
     const char* x = getenv("XDG_CONFIG_HOME");
     const char* h = getenv("HOME");
-    if (x && *x) return join(x, "infamous2-port");
-    return h && *h ? join(join(h, ".config"), "infamous2-port") : std::string();
+    if (x && *x) return join(x, "deadsouls-port");
+    return h && *h ? join(join(h, ".config"), "deadsouls-port") : std::string();
 #endif
 }
 

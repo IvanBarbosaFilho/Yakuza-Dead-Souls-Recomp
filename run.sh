@@ -4,10 +4,10 @@
 # Logs: work/logs/last_run_{out,err}.txt. Extra env vars pass through.
 set -u
 D=$(cd "$(dirname "$0")" && pwd)
-# (2026-12-02) the in-game menu's settings (F2: $XDG_CONFIG_HOME/kenzan-port/settings.ini) are the base: a key
+# (2026-12-02) the in-game menu's settings (F2: $XDG_CONFIG_HOME/deadsouls-port/settings.ini) are the base: a key
 # set there becomes this run's value unless the environment already sets it -- the defaults below
 # (${VAR:-default}) used to win over the menu (RENDER_SCALE stayed 1080p whatever the player chose).
-_ini=${XDG_CONFIG_HOME:-$HOME/.config}/kenzan-port/settings.ini
+_ini=${XDG_CONFIG_HOME:-$HOME/.config}/deadsouls-port/settings.ini
 if [ -f "$_ini" ]; then
   while IFS='=' read -r _k _v; do
     case "$_k" in ''|'#'*|*[!A-Za-z0-9_]*) continue ;; esac

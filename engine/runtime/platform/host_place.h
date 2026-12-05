@@ -52,6 +52,8 @@ enum {
 };
 
 void ps3_host_place_self(int role);
+/* the role this thread was placed with (-1: none yet) */
+int ps3_host_place_role(void);
 
 /* Core budget (perf60): the CPUs this process may use (its affinity mask;
  * PS3_HOST_AFFINITY=<hex> sets one, for tests), and whether they are fewer than

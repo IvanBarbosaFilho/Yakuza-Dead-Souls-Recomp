@@ -262,12 +262,12 @@ static void default_ini_path(char* out, size_t n)
     out[0] = 0;
 #ifdef _WIN32
     const char* base = getenv("APPDATA");
-    if (base && *base) snprintf(out, n, "%s\\kenzan-port\\settings.ini", base);
+    if (base && *base) snprintf(out, n, "%s\\deadsouls-port\\settings.ini", base);
 #else
     const char* x = getenv("XDG_CONFIG_HOME");
     const char* h = getenv("HOME");
-    if (x && *x) snprintf(out, n, "%s/kenzan-port/settings.ini", x);
-    else if (h && *h) snprintf(out, n, "%s/.config/kenzan-port/settings.ini", h);
+    if (x && *x) snprintf(out, n, "%s/deadsouls-port/settings.ini", x);
+    else if (h && *h) snprintf(out, n, "%s/.config/deadsouls-port/settings.ini", h);
 #endif
 }
 
@@ -532,7 +532,7 @@ static int settings_save(void)
     mkdirs_for(s_ini_path);
     FILE* f = fopen(tmp, "w");
     if (!f) return 0;
-    fprintf(f, "# inFAMOUS 2 port -- settings of the in-game menu (F2, or hold L3+R3).\n"
+    fprintf(f, "# Yakuza: Dead Souls port -- settings of the in-game menu (F2, or hold L3+R3).\n"
                "# Same names and values as the environment variables; a variable that is\n"
                "# set when the game starts wins over its line here.\n");
     {

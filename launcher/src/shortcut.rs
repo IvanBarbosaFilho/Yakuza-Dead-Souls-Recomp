@@ -47,17 +47,17 @@ pub fn ensure(data: &std::path::Path) -> Option<String> {
     fs::create_dir_all(&apps).ok()?;
     fs::create_dir_all(&icons).ok()?;
     if let Ok(app) = std::env::var("KZ_APPDIR") {
-        let _ = fs::copy(PathBuf::from(app).join("kenzan.png"), icons.join("kenzan-port.png"));
+        let _ = fs::copy(PathBuf::from(app).join("kenzan.png"), icons.join("deadsouls-port.png"));
     }
     let entry = format!(
-        "[Desktop Entry]\nType=Application\nName=Ryu ga Gotoku Kenzan!\nGenericName=Kenzan! — Launcher\n\
-         Comment=Launcher for the Ryu ga Gotoku Kenzan! PC port\nExec=\"{appimage}\"\nIcon=kenzan-port\n\
-         Terminal=false\nCategories=Game;\nStartupWMClass=kenzan-launcher\n"
+        "[Desktop Entry]\nType=Application\nName=Yakuza: Dead Souls\nGenericName=Dead Souls — Launcher\n\
+         Comment=Launcher for the Yakuza: Dead Souls PC port\nExec=\"{appimage}\"\nIcon=deadsouls-port\n\
+         Terminal=false\nCategories=Game;\nStartupWMClass=deadsouls-launcher\n"
     );
-    fs::write(apps.join("kenzan-port.desktop"), &entry).ok()?;
+    fs::write(apps.join("deadsouls-port.desktop"), &entry).ok()?;
     let mut where_ = vec!["in the applications menu"];
     if let Some(desk) = desktop_dir() {
-        let f = desk.join("kenzan-port.desktop");
+        let f = desk.join("deadsouls-port.desktop");
         if fs::write(&f, &entry).is_ok() {
             #[cfg(unix)]
             {
@@ -88,9 +88,9 @@ mod tests {
         }
         let m = super::ensure(&data).expect("made");
         assert!(m.contains("desktop"), "{m}");
-        let e = std::fs::read_to_string(home.join(".local/share/applications/kenzan-port.desktop")).unwrap();
+        let e = std::fs::read_to_string(home.join(".local/share/applications/deadsouls-port.desktop")).unwrap();
         assert!(e.contains("Exec=\"/opt/Kenzan-x86_64.AppImage\""), "{e}");
-        assert!(home.join("Desktop/kenzan-port.desktop").exists());
+        assert!(home.join("Desktop/deadsouls-port.desktop").exists());
         assert!(super::ensure(&data).is_none(), "only once");
         let _ = std::fs::remove_dir_all(&t);
     }

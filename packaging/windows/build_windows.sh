@@ -39,7 +39,7 @@ if has launcher; then
   export RUSTUP_HOME=$WIN/rustup CARGO_HOME=$WIN/cargo
   nix-shell -p rustup llvmPackages.lld llvmPackages.clang-unwrapped llvmPackages.llvm --run "
     export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link
-    export RUSTFLAGS='-Lnative=$X/crt/lib/x86_64 -Lnative=$X/sdk/lib/um/x86_64 -Lnative=$X/sdk/lib/ucrt/x86_64 -Ctarget-feature=+crt-static'
+    export RUSTFLAGS='-Lnative=$X/crt/lib/x86_64 -Lnative=$X/sdk/lib/um/x86_64 -Lnative=$X/sdk/lib/ucrt/x86_64 -Ctarget-feature=+crt-static --remap-path-prefix=$HOME=~'
     export CC_x86_64_pc_windows_msvc=clang-cl AR_x86_64_pc_windows_msvc=llvm-lib
     export CFLAGS_x86_64_pc_windows_msvc='--target=x86_64-pc-windows-msvc /imsvc$X/crt/include /imsvc$X/sdk/include/ucrt /imsvc$X/sdk/include/um /imsvc$X/sdk/include/shared'
     cd '$D/launcher' && nice -n 19 rustup run stable cargo build --release --target x86_64-pc-windows-msvc \
@@ -78,5 +78,6 @@ if has package; then
   cp "$WIN/7zip/License.txt" "$OUT/licenses/7-Zip-License.txt"
   cp "$WIN/sdl2/SDL2-2.32.10/LICENSE.txt" "$OUT/licenses/SDL2-License.txt"
   cp "$D/launcher/assets/OFL-ShipporiMincho.txt" "$OUT/licenses/"
+  cp "$D"/packaging/licenses/* "$OUT/licenses/"   # engine, glslang, SPIRV-Tools, ImGui, SMAA...
   du -sh "$OUT"
 fi

@@ -688,6 +688,36 @@ static void audio_mix_one_block(void)
                         p, (unsigned long long)port->read_index, block_idx, map);
             } } }
 
+        /* AUDIO_GAPLOG=1: a block read empty right after one with sound -- print how long since the
+         * previous mix (a late/bursty mixer vs a writer that fell behind) and which ring blocks hold
+         * data at that moment. */
+        { static int s_gl = -1; if (s_gl < 0) s_gl = getenv("AUDIO_GAPLOG") ? 1 : 0;
+          if (s_gl) {
+            static u8 had[CELL_AUDIO_PORT_MAX]; static u64 t_prev[CELL_AUDIO_PORT_MAX]; static unsigned ngap;
+            int nz = 0;
+            for (u32 s2 = 0; s2 < CELL_AUDIO_BLOCK_SAMPLES * nch; s2++) if (src[s2] != 0.0f) { nz = 1; break; }
+#ifdef _WIN32
+            LARGE_INTEGER qn, qf2; QueryPerformanceCounter(&qn); QueryPerformanceFrequency(&qf2);
+            u64 t_us = (u64)(qn.QuadPart / (qf2.QuadPart / 1000000));
+#else
+            struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+            u64 t_us = (u64)ts.tv_sec * 1000000ull + (u64)ts.tv_nsec / 1000;
+#endif
+            if (!nz && had[p] && ngap < 400) {
+                char map[36]; u32 b;
+                for (b = 0; b < nblock && b < 32; b++) {
+                    const float* bp = port->buffer + b * CELL_AUDIO_BLOCK_SAMPLES * nch;
+                    int z2 = 0;
+                    for (u32 s3 = 0; s3 < CELL_AUDIO_BLOCK_SAMPLES * nch; s3 += 16) if (bp[s3] != 0.0f) { z2 = 1; break; }
+                    map[b] = z2 ? '#' : '.';
+                }
+                map[b] = 0; ngap++;
+                fprintf(stderr, "[audio-gap] port %d ridx=%llu blk=%u dt=%lluus ring=[%s]\n", p,
+                        (unsigned long long)port->read_index, block_idx,
+                        (unsigned long long)(t_us - t_prev[p]), map);
+            }
+            had[p] = (u8)nz; t_prev[p] = t_us; } }
+
         for (u32 s = 0; s < CELL_AUDIO_BLOCK_SAMPLES; s++) {
             float left, right;
             if (nch >= 2) {
@@ -805,14 +835,34 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
             int hi = CELL_AUDIO_BLOCK_SAMPLES * 6 + 480;
             if (hi > (int)s_wasapi_buf_frames - CELL_AUDIO_BLOCK_SAMPLES)
                 hi = (int)s_wasapi_buf_frames - CELL_AUDIO_BLOCK_SAMPLES;
+            /* (Dead Souls) Below `lo` the clock used to re-anchor to now on every pass, so a drained
+             * device (its clock runs a bit faster than QPC; ~40 s in, the queue sat at the bound) got
+             * 2 blocks mixed 8 us apart. The game writes one block per notify, just in time: the
+             * second read found it empty -- a 5 ms hole, ~150 a minute, the "blown" sound. Now a low
+             * queue pulls the schedule a quarter block earlier per block (1.33x until refilled) and
+             * two mixes are never closer than half a block. PS3_AUDIO_PACE=burst: the old behaviour. */
+            static int s_burst = -1;
+            if (s_burst < 0) s_burst = pace_env && !strcmp(pace_env, "burst");
             LARGE_INTEGER now; QueryPerformanceCounter(&now);
-            const long long due = q0.QuadPart + (long long)blocks * blk_ticks;
-            if (queued >= lo) {
-                if (queued >= hi || now.QuadPart < due) { Sleep(1); continue; }
-                if (now.QuadPart - due > 2 * blk_ticks)
+            long long due = q0.QuadPart + (long long)blocks * blk_ticks;
+            if (s_burst) {
+                if (queued >= lo) {
+                    if (queued >= hi || now.QuadPart < due) { Sleep(1); continue; }
+                    if (now.QuadPart - due > 2 * blk_ticks)
+                        q0.QuadPart = now.QuadPart - (long long)blocks * blk_ticks;
+                } else {
                     q0.QuadPart = now.QuadPart - (long long)blocks * blk_ticks;
+                }
             } else {
-                q0.QuadPart = now.QuadPart - (long long)blocks * blk_ticks;
+                static long long s_last_mix;
+                if (queued >= hi) { Sleep(1); continue; }
+                if (now.QuadPart - due > 2 * blk_ticks) {   /* stalled: re-anchor, no catch-up burst */
+                    q0.QuadPart = now.QuadPart - (long long)blocks * blk_ticks;
+                    due = now.QuadPart;
+                }
+                if (now.QuadPart < due || now.QuadPart - s_last_mix < blk_ticks / 2) { Sleep(1); continue; }
+                if (queued < lo) q0.QuadPart -= blk_ticks / 4;
+                s_last_mix = now.QuadPart;
             }
         }
 #endif

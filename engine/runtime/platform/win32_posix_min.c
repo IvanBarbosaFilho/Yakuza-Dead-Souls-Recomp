@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <errno.h>
 #include <stdint.h>
+#include <stdlib.h>   /* getenv, atoi: DS_IDLE_SLEEP */
 
 /* The force-included header #defines these names; this file defines the
  * real functions, so drop the macros here. */
@@ -57,6 +58,40 @@ int ps3w_clock_gettime(ps3w_clockid_t id, struct timespec* ts)
     return -1;
 }
 
+/* (Dead Souls, 2026-12-03) an idle thread's short sleeps, for real. A sleep below a millisecond spins on QPC
+ * (below), so a thread that polls for work with 20 us sleeps -- the native gs task, the job-chain
+ * interpreter at a JTS -- burns a whole core while it has nothing to do (3 cores at 100% in the field, the
+ * fan never settles; on Linux nanosleep really sleeps). Here a thread whose sleeps have followed one another
+ * (less than 50 us of work between them) for more than DS_IDLE_AFTER_US (2000) sleeps on a high-resolution
+ * waitable timer instead (~0.5-1 ms): a thread that just worked still answers within microseconds, one idle
+ * for 2 ms gives the core back. DS_IDLE_SLEEP=0: always spin (as before). Waits ns either way (spins when it
+ * does not sleep); returns 1 when it slept. */
+static __declspec(thread) uint64_t t_idle_last_end, t_idle_since;
+static __declspec(thread) HANDLE t_idle_timer;
+int ps3w_idle_sleep_ns(uint64_t ns)
+{
+    static int on = -1; static uint64_t after_ns;
+    if (on < 0) {
+        const char* e = getenv("DS_IDLE_SLEEP"); const char* a = getenv("DS_IDLE_AFTER_US");
+        after_ns = (a && atoi(a) > 0 ? (uint64_t)atoi(a) : 2000ull) * 1000ull;
+        on = !(e && *e == '0');
+    }
+    if (!on) { const uint64_t end = qpc_ns() + ns; while (qpc_ns() < end) SwitchToThread(); return 0; }
+    const uint64_t now = qpc_ns();
+    if (now - t_idle_last_end > 50000ull) t_idle_since = now;   /* worked since the last sleep: idle from now */
+    int slept = 0;
+    if (now - t_idle_since >= after_ns) {
+        if (!t_idle_timer) t_idle_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (t_idle_timer) {
+            LARGE_INTEGER due; due.QuadPart = -(LONGLONG)(ns / 100ull ? ns / 100ull : 1);
+            if (SetWaitableTimer(t_idle_timer, &due, 0, NULL, NULL, FALSE)) { WaitForSingleObject(t_idle_timer, INFINITE); slept = 1; }
+        }
+    }
+    if (!slept) { const uint64_t end = now + ns; while (qpc_ns() < end) SwitchToThread(); }
+    t_idle_last_end = qpc_ns();
+    return slept;
+}
+
 /* Sleeps below a millisecond spin on QPC with SwitchToThread, like the
  * toolkit's own sys_timer_usleep Windows branch: Sleep() rounds up to the
  * scheduler quantum, which would turn a 3 us wait into ~1 ms. */
@@ -76,8 +111,7 @@ static void sleep_ns(uint64_t ns)
         Sleep((DWORD)(ns / 1000000ull));
         return;
     }
-    const uint64_t end = qpc_ns() + ns;
-    while (qpc_ns() < end) SwitchToThread();
+    ps3w_idle_sleep_ns(ns);
 }
 
 int ps3w_nanosleep(const struct timespec* req, struct timespec* rem)

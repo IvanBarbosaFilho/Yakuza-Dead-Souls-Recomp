@@ -241,7 +241,7 @@ impl Settings {
     }
 }
 
-/// The game's settings file: $XDG_CONFIG_HOME/kenzan-port/settings.ini (the engine's in-game menu writes it).
+/// The game's settings file: $XDG_CONFIG_HOME/deadsouls-port/settings.ini (the engine's in-game menu writes it).
 pub fn game_ini_path() -> PathBuf {
     // Windows: %APPDATA% only, as the engine (vk_overlay.cpp); elsewhere XDG_CONFIG_HOME, then ~/.config
     #[cfg(windows)]
@@ -250,7 +250,7 @@ pub fn game_ini_path() -> PathBuf {
     let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
         .unwrap_or_else(|| PathBuf::from("."));
-    base.join("kenzan-port").join("settings.ini")
+    base.join("deadsouls-port").join("settings.ini")
 }
 
 pub fn game_ini_keys() -> Vec<String> {
