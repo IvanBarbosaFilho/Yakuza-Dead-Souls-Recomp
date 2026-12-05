@@ -37,7 +37,8 @@ its graphics drawn through Vulkan, at 1080p and up, at 60 FPS.
      `C:\Games\DeadSouls` (not *Program Files*).
 2. Start it (`DeadSouls-x86_64.AppImage`, or `Dead Souls Launcher.exe` on Windows). The first time, it opens on
    the **Install** tab.
-3. Pick **your game**: the disc image (`.iso`) or the extracted disc folder that holds `PS3_GAME`. Press
+3. Pick **your game**: the **decrypted** disc image (`.iso`) of the **USA** release, **BLUS-30826 v1.00** (see
+   [Which copy of the game](#which-copy-of-the-game)), or its extracted folder that holds `PS3_GAME`. Press
    **Install**.
 4. Press **Play**.
 
@@ -47,10 +48,43 @@ changed.
 
 ## What you need
 
-- **Yakuza: Dead Souls**, the North American PS3 disc **BLUS30826** (v1.00), as a decrypted disc image (`.iso`)
-  or its extracted folder. The European and Japanese releases and the PSN version are not supported.
+- **Your copy of the game:** see [Which copy of the game](#which-copy-of-the-game) below. Only one version works.
 - **A PC with:** 64-bit Linux or Windows 10/11, a CPU with AVX2 (Intel 4th gen / AMD Ryzen or newer), a
   graphics card with Vulkan, 16 GB RAM, about 25 GB of free disk space.
+
+## Which copy of the game
+
+The port is recompiled from one exact release of the game, and **only that release works**:
+
+| | |
+|---|---|
+| **Game** | Yakuza: Dead Souls |
+| **Region** | **USA** (North America), English |
+| **Platform** | PlayStation 3, Blu-ray disc |
+| **Serial** | **BLUS-30826** (`BLUS30826` inside the disc) |
+| **Version** | **1.00** (`APP_VER 01.00` in the disc's `PARAM.SFO`) |
+| **Image** | a **decrypted** disc image (`.iso`), or the disc's extracted folder (the one that holds `PS3_GAME`) |
+
+**Not supported:** the European release, the Japanese release (*Ryū ga Gotoku OF THE END*) and the digital (PSN)
+version. Install the disc as it is: the port is made from version 1.00.
+
+**Decrypted, not encrypted:** a raw dump of the Blu-ray (for example a Redump-style `.iso` with its separate disc
+key) is **encrypted**, and the launcher cannot read the game's files from it. Decrypt it first (for example with
+PS3Dec and the disc's key), or use a disc image that is already decrypted (often named `.dec.iso`).
+
+**The image the port was tested with:**
+
+```
+Yakuza - Dead Souls (USA).iso
+size   21,724,135,424 bytes
+SHA-1  62e2f02c6675cc41da4979bfa104a14843e96cc3
+MD5    67cb7f713dca7a241853d9e77de8353c
+```
+
+Another decrypted image of the same disc may not match these hashes byte for byte, and that is fine: the launcher
+does not check the image's hash. It refuses a disc that is not BLUS30826, and after copying it checks the **5,366
+game files**, one by one, against the disc the port was made from. If any file is different or missing, the
+Install tab says which (the full list is in `work/logs/game_check.txt`). An encrypted image fails this check.
 
 ## What you get
 
