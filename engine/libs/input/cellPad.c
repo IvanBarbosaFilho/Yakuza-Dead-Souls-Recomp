@@ -25,6 +25,11 @@
 #include "pad_stick.h"                      /* dead zones, anti-dead zone, saturation, squircle */
 #include "pad_mouse_direct.h"               /* [mouse] direct mode's claim, PS3_MOUSE_SCRIPT */
 #include "../../include/ps3emu/ps3_pad_icons.h"   /* the last device used, for the prompt glyphs */
+#include "../../include/ps3emu/ps3_pad_turbo.h"   /* turbo buttons (a title's accessibility option) */
+volatile uint32_t g_pad_turbo_mask;
+volatile int      g_pad_turbo_hz = 15;
+volatile uint32_t g_pad_held_mask;
+volatile uint32_t g_pad_inject_mask;
 
 /* ---------------------------------------------------------------------------
  * Backend selection
@@ -3183,6 +3188,51 @@ skip_inject: ;
         for (unsigned k = 0; k < sizeof pm / sizeof pm[0]; k++)
             if ((data->button[pm[k].word] & pm[k].bit) && data->button[pm[k].off] == 0)
                 data->button[pm[k].off] = 255;
+    }
+
+    /* What the player holds (before turbo / injection), and injected presses (ps3emu/ps3_pad_turbo.h):
+     * the buttons in g_pad_inject_mask read pressed in the first half of each g_pad_turbo_hz pulse. */
+    if (port_no == 0) {
+        g_pad_held_mask = (u32)(data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] & 0xFF) |
+                          ((u32)(data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] & 0xFF) << 8);
+        const u32 im = g_pad_inject_mask;
+        const int ihz = g_pad_turbo_hz > 0 && g_pad_turbo_hz <= 30 ? g_pad_turbo_hz : 15;
+        if (im && !((GetTickCount64() * (unsigned long long)ihz * 2ull / 1000ull) & 1ull)) {
+            data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)(im & 0xFF);
+            data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((im >> 8) & 0xFF);
+            if (setting & CELL_PAD_SETTING_PRESS_ON) {
+                static const struct { u16 mask; u8 off; } ip[] = {
+                    { 0x1000, CELL_PAD_BTN_OFFSET_PRESS_TRIANGLE }, { 0x2000, CELL_PAD_BTN_OFFSET_PRESS_CIRCLE },
+                    { 0x4000, CELL_PAD_BTN_OFFSET_PRESS_CROSS },    { 0x8000, CELL_PAD_BTN_OFFSET_PRESS_SQUARE },
+                    { 0x0400, CELL_PAD_BTN_OFFSET_PRESS_L1 }, { 0x0800, CELL_PAD_BTN_OFFSET_PRESS_R1 },
+                    { 0x0100, CELL_PAD_BTN_OFFSET_PRESS_L2 }, { 0x0200, CELL_PAD_BTN_OFFSET_PRESS_R2 } };
+                for (unsigned k = 0; k < sizeof ip / sizeof ip[0]; k++)
+                    if (im & ip[k].mask) data->button[ip[k].off] = 255;
+            }
+        }
+    }
+
+    /* Turbo (ps3emu/ps3_pad_turbo.h, a title's accessibility option: "hold instead of mashing"): the
+     * buttons in g_pad_turbo_mask that are held read pressed and released in turn, g_pad_turbo_hz
+     * presses a second, by the clock (the same at any frame rate); their pressure goes with them. */
+    if (port_no == 0 && g_pad_turbo_mask) {
+        const u32 tm = g_pad_turbo_mask;
+        const int hz = g_pad_turbo_hz > 0 && g_pad_turbo_hz <= 30 ? g_pad_turbo_hz : 15;
+        const unsigned long long ms = GetTickCount64();
+        if ((ms * (unsigned long long)hz * 2ull / 1000ull) & 1ull) {   /* the released half of each press */
+            static const struct { u16 mask; u8 off; } tp[] = {
+                { 0x0020, CELL_PAD_BTN_OFFSET_PRESS_RIGHT }, { 0x0080, CELL_PAD_BTN_OFFSET_PRESS_LEFT },
+                { 0x0010, CELL_PAD_BTN_OFFSET_PRESS_UP },    { 0x0040, CELL_PAD_BTN_OFFSET_PRESS_DOWN },
+                { 0x1000, CELL_PAD_BTN_OFFSET_PRESS_TRIANGLE }, { 0x2000, CELL_PAD_BTN_OFFSET_PRESS_CIRCLE },
+                { 0x4000, CELL_PAD_BTN_OFFSET_PRESS_CROSS },    { 0x8000, CELL_PAD_BTN_OFFSET_PRESS_SQUARE },
+                { 0x0400, CELL_PAD_BTN_OFFSET_PRESS_L1 }, { 0x0800, CELL_PAD_BTN_OFFSET_PRESS_R1 },
+                { 0x0100, CELL_PAD_BTN_OFFSET_PRESS_L2 }, { 0x0200, CELL_PAD_BTN_OFFSET_PRESS_R2 } };
+            data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] &= (u16)~(tm & 0xFF);
+            data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] &= (u16)~((tm >> 8) & 0xFF);
+            if (setting & CELL_PAD_SETTING_PRESS_ON)
+                for (unsigned k = 0; k < sizeof tp / sizeof tp[0]; k++)
+                    if (tm & tp[k].mask) data->button[tp[k].off] = 0;
+        }
     }
 
     /* Sensor data (only meaningful if SENSOR_ON) */

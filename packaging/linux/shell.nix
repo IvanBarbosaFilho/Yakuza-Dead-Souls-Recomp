@@ -7,7 +7,7 @@ let
                       libxscrnsaver libxinerama libxcb libdecor libpulseaudio alsa-lib dbus ];
 in
 pkgs.mkShell {
-  nativeBuildInputs = with pkgs; [ rustc cargo pkg-config _7zz squashfsTools curl imagemagick ];
+  nativeBuildInputs = with pkgs; [ rustc cargo pkg-config _7zz squashfsTools curl imagemagick patchelf ];
   buildInputs = libs;
   shellHook = ''
     export LD_LIBRARY_PATH=${pkgs.lib.makeLibraryPath libs}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}

@@ -522,7 +522,13 @@ def pgo_runtime_linux(bindir):
                 glob.glob(os.path.join(os.path.dirname(bindir), "lib", "clang", "*", "lib", "linux", "libclang_rt.profile-x86_64.a")))
     if not rt:
         die("--pgo gen: no libclang_rt.profile*.a in the LLVM folder")
-    return [rt[-1], "-u", "__llvm_profile_runtime"]
+    extra = []   # the runtime registers its at-exit writer with atexit, which glibc keeps in libc_nonshared.a
+    cc = os.path.join(bindir, "clang")
+    if os.path.exists(cc):
+        nonshared = subprocess.run([cc, "-print-file-name=libc_nonshared.a"], capture_output=True, text=True).stdout.strip()
+        if os.path.isabs(nonshared) and os.path.exists(nonshared):
+            extra = [nonshared]
+    return [rt[-1], "-u", "__llvm_profile_runtime"] + extra
 
 
 if __name__ == "__main__":

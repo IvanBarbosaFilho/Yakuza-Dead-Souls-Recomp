@@ -67,6 +67,40 @@ for f in "$APP"/usr/lib/*.so*; do add_with_deps "$f"; done
 LDSO=$(ldd "$APP/usr/bin/KenzanRecomp" | awk '/ld-linux-x86-64/ {print $1}')
 cp -L "$LDSO" "$APP/usr/lib/ld-linux-x86-64.so.2"
 chmod +x "$APP/usr/lib/ld-linux-x86-64.so.2"
+# GL/EGL and Vulkan loaders for systems that keep none in the usual folders (NixOS: libglvnd and
+# vulkan-loader live in the nix store). Vendor-neutral dispatchers only -- the drivers stay the host's.
+# AppRun puts them on the path only when the host has no libEGL.so.1 / libvulkan.so.1 of its own.
+FB="$APP/usr/lib/fallback"; mkdir -p "$FB"
+GLVND=$(nix-build '<nixpkgs>' -A libglvnd --no-out-link)
+VKL=$(nix-build '<nixpkgs>' -A vulkan-loader --no-out-link)
+for l in libEGL.so.1 libGL.so.1 libGLX.so.0 libGLdispatch.so.0 libOpenGL.so.0 libGLESv2.so.2; do cp -L "$GLVND/lib/$l" "$FB/$l"; done
+cp -L "$VKL/lib/libvulkan.so.1" "$FB/libvulkan.so.1"
+for f in "$FB"/*.so*; do add_with_deps "$f"; done
+# Host libraries asked for by their unversioned (-dev) names: nixpkgs' ffmpeg links "libvulkan.so", which
+# Ubuntu/Debian/Fedora only ship in their -dev packages (the game would not start there). Ask for the
+# runtime names instead.
+for f in "$APP"/usr/bin/KenzanRecomp "$APP"/usr/bin/deadsouls-launcher "$APP"/usr/lib/*.so* "$FB"/*.so*; do
+  for n in $(patchelf --print-needed "$f" 2>/dev/null); do
+    case $n in
+      libvulkan.so) chmod u+w "$f"; patchelf --replace-needed "$n" libvulkan.so.1 "$f" ;;
+      libGL.so)     chmod u+w "$f"; patchelf --replace-needed "$n" libGL.so.1 "$f" ;;
+      libEGL.so)    chmod u+w "$f"; patchelf --replace-needed "$n" libEGL.so.1 "$f" ;;
+      libdrm.so)    chmod u+w "$f"; patchelf --replace-needed "$n" libdrm.so.2 "$f" ;;
+      libgbm.so)    chmod u+w "$f"; patchelf --replace-needed "$n" libgbm.so.1 "$f" ;;
+    esac
+  done
+done
+# every library a bundled file needs must be in the bundle, or be a host library (SKIP) by its runtime name
+bad=0
+for f in "$APP"/usr/bin/KenzanRecomp "$APP"/usr/bin/deadsouls-launcher "$APP"/usr/libexec/7zz "$APP"/usr/lib/*.so* "$FB"/*.so*; do
+  for n in $(patchelf --print-needed "$f" 2>/dev/null); do
+    [ -e "$APP/usr/lib/$n" ] || [ -e "$FB/$n" ] && continue
+    case $n in libc.so.6|libm.so.6|libdl.so.2|librt.so.1|libpthread.so.0|ld-linux-x86-64.so.2) continue ;; esac
+    if [[ $n =~ $SKIP ]] && [[ $n =~ \.so\.[0-9] ]]; then continue; fi
+    echo "   MISSING: $(basename "$f") needs $n"; bad=1
+  done
+done
+[ $bad = 0 ] || { echo "a bundled file needs a library that is neither bundled nor a host runtime library"; exit 1; }
 echo "   $(ls "$APP/usr/lib" | wc -l) libraries"
 
 echo "== launchers"
@@ -78,7 +112,27 @@ HERE=$(dirname "$(readlink -f "$0")")
 export KZ_APPDIR="$HERE"
 export KZ_LDSO="$HERE/usr/lib/ld-linux-x86-64.so.2"
 HOST=/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu:/usr/lib64:/lib64:/usr/lib:/lib:/run/opengl-driver/lib
+# the bundle's ld-linux does not read the host's ld.so.cache: add the folders the host lists (drivers that
+# live elsewhere, e.g. /usr/lib64/nvidia), after the usual ones
+for c in /etc/ld.so.conf /etc/ld.so.conf.d/*.conf; do
+  [ -f "$c" ] || continue
+  while read -r d _; do
+    case $d in /*) [ -d "$d" ] && case ":$HOST:" in *":$d:"*) ;; *) HOST="$HOST:$d" ;; esac ;; esac
+  done < "$c"
+done
 export KZ_LIBPATH="$HERE/usr/lib:$HOST"
+# no GL/EGL or Vulkan loader of the host's (NixOS): the bundle's (usr/lib/fallback), after the host's
+has() { local IFS=:; for d in $HOST; do [ -e "$d/$1" ] && return 0; done; return 1; }
+if ! has libEGL.so.1 || ! has libvulkan.so.1; then export KZ_LIBPATH="$KZ_LIBPATH:$HERE/usr/lib/fallback"; fi
+# the bundle's libX11/libxkbcommon look for their data under /nix/store: the host's
+[ -z "${XLOCALEDIR:-}" ] && [ -d /usr/share/X11/locale ] && export XLOCALEDIR=/usr/share/X11/locale
+[ -z "${XKB_CONFIG_ROOT:-}" ] && [ -d /usr/share/X11/xkb ] && export XKB_CONFIG_ROOT=/usr/share/X11/xkb
+# libXcursor/libwayland-cursor: the cursor themes (the bundle's look under /nix/store)
+[ -z "${XCURSOR_PATH:-}" ] && export XCURSOR_PATH="$HOME/.local/share/icons:$HOME/.icons:/usr/share/icons:/usr/share/pixmaps"
+# the bundle's SDL3 dlopens the Vulkan loader and libX11-xcb by their /nix/store paths: without these the
+# game window fails off NixOS ("SDL_CreateWindow failed: Failed loading /nix/store/.../libvulkan.so.1")
+[ -z "${SDL_VULKAN_LIBRARY:-}" ] && export SDL_VULKAN_LIBRARY=libvulkan.so.1
+[ -z "${SDL_X11_XCB_LIBRARY:-}" ] && export SDL_X11_XCB_LIBRARY=libX11-xcb.so.1
 export PATH="$HERE/usr/bin:$PATH"
 exec "$KZ_LDSO" --library-path "$KZ_LIBPATH" "$HERE/usr/bin/deadsouls-launcher" "$@"
 EOF

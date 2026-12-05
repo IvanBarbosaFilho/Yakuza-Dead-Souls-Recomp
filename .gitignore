@@ -35,3 +35,6 @@ tools/cri/order_test
 *.bin
 *.before_*
 deadsouls.ini
+
+# the title's cheats (title knowledge, private: lift/cheats/, linked here)
+port/cheats.cpp
