@@ -211,6 +211,25 @@ static char  g_dir_path[FS_MAX][1024];   /* host path per open dir (for readdir 
 
 /* PS3RECOMP_LIMITS: open descriptors (the highest one in use) and a full table. */
 static ps3_lim s_lim_fds = PS3_LIM_INIT("fs_fds", FS_MAX - 3);
+/* (Dead Souls, 2026-12-03) Windows: guest files are UNBUFFERED FILE*s. The UCRT's stdio buffer returns the
+ * wrong bytes for some fseek+fread sequences on a read-only stream: replaying the battle loader's exact
+ * lseek/read sequence on battlestart.par (a 0x4000 read ending at 0x22000, then a seek back to 0x21800 and a
+ * 0x800 read, ...) gives 8 of 120 reads with data from another offset while ftell reports the right one; glibc
+ * does not. The game's small-entry path (a 0x800 sector read, then the SLLZ entry decoded from inside it) then
+ * decoded garbage, left the GMT's buffer unwritten and marked it loaded: the battle crash (a motion header of
+ * garbage -> a huge alloc -> NULL). With no buffer every fread is a direct _read at the true position (0 of 120
+ * bad); the guest reads 0x800 and up, so nothing is lost. DS_FS_CRTBUF=1: the CRT buffer back (A/B). */
+static void fs_host_unbuffer(FILE* f)
+{
+#ifdef _WIN32
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("DS_FS_CRTBUF"); on = !(e && *e == '1'); }
+    if (on && f) setvbuf(f, NULL, _IONBF, 0);
+#else
+    (void)f;
+#endif
+}
+
 static int fd_alloc_file(FILE* f)
 {
     for (int i = 3; i < FS_MAX; i++) if (!g_files[i] && !g_dirs[i]) {
@@ -278,6 +297,7 @@ static void cellFsOpen(ppu_context* ctx)
                           ? ((flags & CELL_FS_O_APPEND) ? "ab" : "wb")
                           : "rb";
     FILE* f = fdopen(hfd, fmode);
+    fs_host_unbuffer(f);
     if (!f) {
         close(hfd);
         ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return;
@@ -351,6 +371,7 @@ static void cellFsSdataOpen(ppu_context* ctx)
     }
     FILE* f = fdopen(hfd, "rb");
     if (!f) { close(hfd); ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+    fs_host_unbuffer(f);
     /* If the file IS still NPD-encrypted, we can't serve it plaintext here --
      * warn loudly rather than hand back ciphertext the title will choke on.
      * Use portable fread/fseek (POSIX read()/ssize_t aren't available under the
@@ -479,6 +500,12 @@ static void cellFsRead(ppu_context* ctx)
 #ifdef _WIN32
     if (getenv("PS3_FSLOG") && buf==0 && raw_nbytes>0x10000) { static int _b=0; if(PS3_LOG_FIRST(_b, 2)){ void* fr[30]; unsigned short nn=RtlCaptureStackBackTrace(0,30,fr,0); uintptr_t mb=(uintptr_t)GetModuleHandleA(0); fprintf(stderr,"[FSBT] null-buf read caller rvas:"); for(unsigned short i=0;i<nn&&i<16;i++) fprintf(stderr," %llX",(unsigned long long)((uintptr_t)fr[i]-mb)); fprintf(stderr,"\n"); } }
 #endif
+    /* DS_FS_READ_BUF=1 (Dead Souls, 2026-12-03): every read with its guest destination, file position, thread and
+     * caller -- which file landed in the unrelocated object of the battle crash, and when. */
+    { static int on = -1; if (on < 0) { const char* e = getenv("DS_FS_READ_BUF"); on = e && *e == '1'; }
+      if (on) fprintf(stderr, "[fsbuf] fd=%d %s pos=0x%lX n=0x%zX -> buf %08X..%08X tid=%llu lr=%08X\n", fd,
+                      (fd >= 0 && fd < FS_MAX) ? g_fd_path[fd] : "?", fpos_before, n, buf, buf + (uint32_t)n,
+                      (unsigned long long)ctx->thread_id, (uint32_t)ctx->lr); }
     /* Per-fd totals, not just the first 50 lines. The flat cap made "this file is
      * opened and never read" unfalsifiable: reads on a later-opened fd fall off
      * the end of the log and look identical to reads that never happen.

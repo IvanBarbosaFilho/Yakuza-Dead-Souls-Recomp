@@ -15,9 +15,6 @@ No emulator while you play.
 
 > **Beta.** The game boots and plays through on Linux, but only a few people on a few PCs have played it. Please
 > [report](../../issues) what you find.
->
-> **Windows: known issue.** On some PCs the game can freeze on the first loading screen. We are working on it;
-> the Linux build is not affected.
 
 ## What this is
 
@@ -25,9 +22,12 @@ Yakuza: Dead Souls never got a PC version. This port takes the game's PS3 code (
 SPU programs), translates it into C/C++ and compiles it for the PC. The game then runs directly on your CPU, with
 its graphics drawn through Vulkan, at 1080p and up, at 60 FPS.
 
-> **You need your own copy of the game.** The release contains the port (the engine, the launcher and the
-> game's recompiled code) but **no game data**: models, textures, sound, video and text all come from your own
-> disc.
+> **You need your own copy of the game.** The release contains the port: the engine, the launcher, the game's
+> recompiled code, and two things taken from the game's program that the recompiled code needs to run: its main
+> executable (`EBOOT_60.elf`, with the 60 FPS patch applied; the recompiled code reads its data from it) and the
+> game's shaders already translated to Vulkan (`shader_seed`, so the game does not stutter compiling them). It
+> contains **no game data**: models, textures, sound, video and text all come from your own disc, and the port
+> does not run without it.
 
 ## Install
 
@@ -78,16 +78,16 @@ tab or in F2 → Controls. The mouse cursor is hidden while you play and comes b
 `DeadSouls-x86_64.AppImage` runs on any recent 64-bit distribution: it carries its own libraries and uses your
 system's graphics driver. Make it executable (`chmod +x`) and start it.
 
-Your settings, the installed game, saves and logs are in `~/.local/share/kenzan-port/`, and the shader cache is in
-`~/.cache/kenzan-port/`. (The port shares its engine, and for now these folder names, with the
-[Kenzan port](https://github.com/IvanBarbosaFilho/Yakuza-Kenzan-Recomp).)
+Your settings, the installed game, saves and logs are in `~/.local/share/deadsouls-port/`, the in-game menu's
+settings in `~/.config/deadsouls-port/`, and the shader cache in `~/.cache/ps3recomp/shader_cache/`.
 
 ## Windows
 
 `Dead Souls Launcher.exe` and the `engine` folder next to it are the whole port. Nothing is installed into
 Windows and no Visual C++ runtime is needed. Settings (`deadsouls.ini`, `input.toml`), the installed game
-(`game\`), saves and logs (`work\`) live in the same folder: move or copy the folder and it still plays. To
-uninstall, delete it.
+(`game\`), saves and logs (`work\`) live in the same folder: move or copy the folder and it still plays. Two
+things live outside it: the in-game menu's settings (`%APPDATA%\deadsouls-port`) and the shader cache
+(`%LOCALAPPDATA%\ps3recomp\shader_cache`). To uninstall, delete the folder and those two.
 
 The programs are not code-signed, so Windows SmartScreen may warn the first time: **More info → Run anyway**.
 
@@ -95,7 +95,7 @@ The programs are not code-signed, so Windows SmartScreen may warn the first time
 
 **Where are my saves?**
 `work/gamedata/dev_hdd0/home/00000001/savedata` inside the port's data folder (Linux:
-`~/.local/share/kenzan-port/`, Windows: the port's folder). They are PS3 saves, so you can copy them in and out.
+`~/.local/share/deadsouls-port/`, Windows: the port's folder). They are PS3 saves, so you can copy them in and out.
 
 **Can I use saves from RPCS3?**
 Yes: copy the `BLUS30826…` folders from RPCS3's `dev_hdd0/home/00000001/savedata` into the folder above.

@@ -127,7 +127,7 @@ typedef int  (*ps3_mv_put_rsx_hook_fn)(uint32_t ea, uint32_t size);  /* g_spu_pu
     F(spu_overlay_register_sig) F(spu_patch_find) F(spu_patch_register) F(spu_rchcnt) F(spu_rdch) \
     F(spu_rdch_raw) F(spu_register_function) F(spu_register_stack_reset_entry) \
     F(spu_resident_slot_stale) F(spu_stop) F(spu_workload_register_img) F(spu_wrch) \
-    F(spu_wrch_cmd_fast) F(spu_wrch_raw) F(spu_wrch_tagupd_fast) F(ds_chain_guard_notify) F(spu_njob_register) F(spu_njob_mfc) F(spu_njob_out) F(spu_njob_in) F(pxn_mode) F(pxn_emit_burst) F(pxn_check_burst) F(pxn_cap_begin) F(pxn_cap_end) F(pxn_verify) F(pxn_gs_block) F(spu_native_find) F(ds_us_now) F(ds_yield) F(ds_sleep_us) F(ds_timer_slack_1us) F(ds_task_put_note) F(ps3_ft_game_wait) F(spu_coh_dump_contexts) F(spu_edge_vp_note_other) F(spu_lockline_read_begin) F(spu_lockline_read_valid) F(spu_ls_watch_list) F(spu_ls_watch_ring_dma) F(spu_overlay_note_get) F(spu_reloc_head_stale)
+    F(spu_wrch_cmd_fast) F(spu_wrch_raw) F(spu_wrch_tagupd_fast) F(ds_chain_guard_notify) F(spu_njob_register) F(spu_njob_mfc) F(spu_njob_out) F(spu_njob_in) F(pxn_mode) F(pxn_emit_burst) F(pxn_check_burst) F(pxn_cap_begin) F(pxn_cap_end) F(pxn_verify) F(pxn_gs_block) F(spu_native_find) F(ds_us_now) F(ds_yield) F(ds_sleep_us) F(ds_job_wait) F(ds_timer_slack_1us) F(ds_task_put_note) F(ps3_ft_game_wait) F(spu_coh_dump_contexts) F(spu_edge_vp_note_other) F(spu_lockline_read_begin) F(spu_lockline_read_valid) F(spu_ls_watch_list) F(spu_ls_watch_ring_dma) F(spu_overlay_note_get) F(spu_reloc_head_stale)
 /* What the module has from the C library and the OS (Windows: the engine's own; see
  * ps3_module_libc.c, which also names any extra the shim headers declare). */
 #define PS3_MODULE_LIBC(F) \

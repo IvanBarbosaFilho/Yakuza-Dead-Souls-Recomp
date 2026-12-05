@@ -13,6 +13,8 @@ mod update;
 mod import;
 mod lang;
 mod verify;
+mod shaders;
+mod oldcopy;
 
 use art::*;
 use config::{Choice, Settings};
@@ -76,6 +78,12 @@ struct App {
     lang_after: Option<lang::Lang>,
     /// the Home page asks for the ISO (to separate the translation) or the translation archive
     lang_ask: Option<lang::Lang>,
+    /// the shader step (shaders.rs): after the install's file check, or from the Install tab
+    shader_job: Option<shaders::ShaderJob>,
+    shaders_after_verify: bool,
+    verify_seen: bool,   // the current check's end already handled (poll_verify)
+    /// the copies a reinstall kept (game.old-…), offered for deletion once the new game checks out
+    old: oldcopy::OldCopies,
 }
 
 /// The project folder: the first ancestor of the launcher (or of the working directory) with run.sh.
@@ -178,6 +186,10 @@ impl App {
             lang_job: None,
             lang_after: None,
             lang_ask: None,
+            shader_job: None,
+            shaders_after_verify: false,
+            verify_seen: false,
+            old: Default::default(),
         };
         if let Some(m) = lang::recover(&app.root) {
             app.flash(&m);
@@ -485,6 +497,13 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_game();
         self.poll_lang();
+        if let Some(j) = self.shader_job.as_mut() {
+            j.poll();
+        }
+        poll_verify(self);
+        if let Some(m) = self.old.poll(&self.root) {
+            self.flash(&m);
+        }
         self.update_window(ctx);
         // the embers move: ~30 redraws a second while the window is shown
         ctx.request_repaint_after(Duration::from_millis(33));
@@ -586,8 +605,11 @@ impl eframe::App for App {
                         if let Some(m) = &self.last_exit {
                             ui.label(RichText::new(m).color(MUTED).size(13.5));
                         }
-                        let can = self.st_game.ok && self.st_port.ok && self.game.is_none();
-                        let label = if self.game.is_some() { "PLAYING…" } else { "PLAY" };
+                        let shading = self.shader_job.as_ref().map(|j| j.running()).unwrap_or(false);
+                        let verifying = verify_running(self);
+                        let can = self.st_game.ok && self.st_port.ok && self.game.is_none() && !shading && !verifying;
+                        let label = if self.game.is_some() { "PLAYING…" } else if verifying { "CHECKING…" }
+                                    else if shading { "COMPILING…" } else { "PLAY" };
                         if play_button(ui, label, can).clicked() {
                             self.play();
                         }
@@ -667,6 +689,8 @@ fn status_line(ui: &mut egui::Ui, st: &checks::Status) {
 }
 
 fn home(ui: &mut egui::Ui, app: &mut App) {
+    setup_card(ui, app, false);
+    old_copies_card(ui, app);
     section(ui, "Ready to play");
     card(ui, |ui| {
         status_line(ui, &app.st_game);
@@ -1005,9 +1029,11 @@ fn install_tab(ui: &mut egui::Ui, app: &mut App) {
     card(ui, |ui| {
         status_line(ui, &app.st_game);
         if app.st_game.ok {
-            ui.label(RichText::new("The game is already installed. Installing again keeps the current copy as game.old-….").color(MUTED).size(14.0));
+            ui.label(RichText::new("The game is already installed. Installing again keeps the current copy as game.old-… until the new one passes the file check; then it can be deleted here.").color(MUTED).size(14.0));
         }
     });
+    setup_card(ui, app, true);
+    old_copies_card(ui, app);
     // already installed by an earlier version of the port: use it instead of installing again
     // ((Dead Souls) off: no earlier version; a folder with PS3_GAME goes in the field below)
     if false && !app.st_game.ok {
@@ -1069,6 +1095,7 @@ fn install_tab(ui: &mut egui::Ui, app: &mut App) {
             std::thread::spawn(move || install::run(root, disc, patch, job));
             app.job = Some(shared);
             app.verify_after_install = true;   /* the files checked as soon as it ends well */
+            app.shaders_after_verify = true;   /* then the shaders compiled, when the files are good */
         }
         if running {
             ui.label(RichText::new("Do not close the launcher while installing.").color(GOLD));
@@ -1090,16 +1117,145 @@ fn install_tab(ui: &mut egui::Ui, app: &mut App) {
                         ui.label(RichText::new(l).monospace().size(12.5).color(MUTED));
                     }
                 });
-            if g.done {
-                app.checks_at = None;   // re-check the game on the next frame
-                if app.verify_after_install && g.error.is_none() {
-                    app.verify_after_install = false;
-                    start_verify(app);
-                }
-            }
         }
     }
     verify_section(ui, app);
+    shader_section(ui, app);
+}
+
+/// (2026-12-04) The setup after an install -- install, file check, shaders -- in one card at the top of Home
+/// and of the Install tab: the check and the shader step ran out of sight at the bottom of the Install tab
+/// (a player never saw the check, and played meanwhile). Shown on both, from the first step (hidden on the
+/// Install tab while installing, it was missed there too); the install's log stays below INSTALL.
+/// (2026-12-04) A reinstall keeps the previous game as game.old-<secs> (install.rs move_aside): a whole second
+/// copy, about 20 GB, the player never saw. Offered for deletion once the new game passed the file check, with
+/// nothing installing, checking or compiling; the delete runs in a thread (oldcopy.rs).
+fn old_copies_card(ui: &mut egui::Ui, app: &mut App) {
+    if app.old.found.is_empty() && !app.old.deleting() {
+        return;
+    }
+    let busy = app.job.as_ref().map(|j| j.lock().map(|g| !g.done).unwrap_or(false)).unwrap_or(false)
+        || verify_running(app)
+        || app.shader_job.as_ref().map(|j| j.running()).unwrap_or(false);
+    let checked = matches!(verify::last_result(&app.root), Some((true, _)));
+    if !app.old.deleting() && (busy || !checked || !app.st_game.ok) {
+        return;
+    }
+    section(ui, "Previous copy of the game");
+    card(ui, |ui| {
+        if app.old.deleting() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Deleting the previous copy…").color(TEXT).size(15.0));
+            });
+            return;
+        }
+        let total = oldcopy::gb(app.old.total());
+        for (p, n) in &app.old.found {
+            ui.label(RichText::new(format!("{} ({})", p.display(), oldcopy::gb(*n))).color(TEXT).size(14.5));
+        }
+        ui.label(RichText::new("Kept by the reinstall. The new copy passed the file check, so this one is no longer used.")
+            .color(MUTED).size(13.5));
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if !app.old.confirm {
+                if ui.button(format!("Delete it ({total})")).clicked() {
+                    app.old.confirm = true;
+                }
+            } else {
+                if ui.button(RichText::new(format!("Delete {total} for good")).color(BAD)).clicked() {
+                    app.old.start_delete();
+                }
+                if ui.button("Cancel").clicked() {
+                    app.old.confirm = false;
+                }
+                ui.label(RichText::new("Your saves and settings are not in it.").color(MUTED).size(13.5));
+            }
+        });
+    });
+}
+
+fn setup_card(ui: &mut egui::Ui, app: &mut App, _on_install_tab: bool) {
+    let install = app.job.as_ref().and_then(|j| j.lock().ok().map(|g| (g.done, g.frac, g.step.clone())));
+    let verify = app.verify_job.as_ref().and_then(|j| j.lock().ok().map(|g| (g.done, g.frac, g.step.clone())));
+    let shading = app.shader_job.as_ref().map(|j| j.running()).unwrap_or(false);
+    let (title_s, frac, line): (&str, f32, String) = match (&install, &verify) {
+        (Some((false, f, s)), _) => ("Step 1 of 3: installing the game", *f, s.clone()),
+        (_, Some((false, f, s))) => ("Step 2 of 3: checking the game files", *f, s.clone()),
+        _ if shading => ("Step 3 of 3: compiling the shaders", 0.0, String::new()),
+        _ if app.shaders_after_verify && app.game.is_some() => {
+            section(ui, "Setup");
+            card(ui, |ui| {
+                ui.label(RichText::new("The shaders compile when the game closes.").color(MUTED).size(14.0));
+            });
+            return;
+        }
+        _ => return,
+    };
+    section(ui, "Setup");
+    card(ui, |ui| {
+        ui.label(RichText::new(title_s).font(title(16.0)).color(GOLD));
+        ui.add_space(4.0);
+        if shading {
+            shader_progress(ui, app);
+        } else {
+            ui.add(egui::ProgressBar::new(frac).fill(CRIMSON).desired_height(20.0)
+                .text(RichText::new(format!("{:.0}%", frac * 100.0)).color(Color32::WHITE)));
+            ui.label(RichText::new(line).color(TEXT).size(14.0));
+        }
+        ui.label(RichText::new("PLAY is available when the setup ends (the shader step can be skipped).").color(MUTED).size(13.0));
+    });
+}
+
+/// Start the shader step (shaders.rs), unless the game or a step already runs.
+fn start_shaders(app: &mut App) {
+    if app.game.is_some() || app.shader_job.as_ref().map(|j| j.running()).unwrap_or(false) {
+        return;
+    }
+    if app.s != app.saved {
+        app.save();
+    }
+    match shaders::ShaderJob::start(&app.lay, &app.s.fps, &app.s.env()) {
+        Ok(j) => app.shader_job = Some(j),
+        Err(e) => app.flash(&format!("Could not compile the shaders: {e}")),
+    }
+}
+
+/// The shader step's progress and its Skip button (Install tab, and Home while it runs).
+fn shader_progress(ui: &mut egui::Ui, app: &mut App) {
+    let Some(j) = app.shader_job.as_mut() else { return };
+    if j.running() {
+        ui.add(egui::ProgressBar::new(j.frac()).fill(CRIMSON).desired_height(20.0)
+            .text(RichText::new(format!("{:.0}%", j.frac() * 100.0)).color(Color32::WHITE)));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(j.line()).font(title(15.0)).color(TEXT));
+            if ui.add_enabled(!j.stopping(), egui::Button::new("Skip")).on_hover_text(
+                "Stop now and keep what was compiled: the rest compiles while you play (the first session may stutter).")
+                .clicked() {
+                j.stop();
+            }
+        });
+    } else if let Some((ok, m)) = &j.ended {
+        ui.label(RichText::new(m).font(title(15.0)).color(if *ok { GOLD } else { BAD }));
+    }
+}
+
+/// The Install tab's "Shaders" card.
+fn shader_section(ui: &mut egui::Ui, app: &mut App) {
+    let running = app.shader_job.as_ref().map(|j| j.running()).unwrap_or(false);
+    ui.add_space(10.0);
+    section(ui, "Shaders");
+    card(ui, |ui| {
+        ui.label(RichText::new("Compiles the game's shaders ahead of time, in the background (no window), so the first             session does not stutter while it builds them. It runs on its own after an install; it can be stopped             at any point and run again later to finish.").color(MUTED).size(14.0));
+        ui.add_space(6.0);
+        let b = egui::Button::new(RichText::new(if running { "Compiling…" } else { "Compile shaders" }).color(Color32::WHITE))
+            .fill(CRIMSON).stroke(Stroke::new(1.0, GOLD));
+        if ui.add_enabled(!running && app.st_game.ok && app.game.is_none(), b).clicked() {
+            start_shaders(app);
+        }
+    });
+    ui.add_space(6.0);
+    shader_progress(ui, app);
 }
 
 /// V1.0.3: start the game-file check (verify.rs) on its own thread.
@@ -1108,6 +1264,7 @@ fn start_verify(app: &mut App) {
     let (data, job) = (app.root.clone(), p.clone());
     std::thread::spawn(move || verify::run(data, job));
     app.verify_job = Some(p);
+    app.verify_seen = false;
 }
 
 /// The Install tab's "Game files" card: the button, the progress, what is wrong.
@@ -1141,9 +1298,48 @@ fn verify_section(ui: &mut egui::Ui, app: &mut App) {
                         }
                     });
             }
-            if g.done {
-                app.checks_at = None;   // the Home page's warning follows the new result
+        }
+    }
+}
+
+/// The game files' check running (the Install tab's job): PLAY waits for it, as it reads the whole game.
+fn verify_running(app: &App) -> bool {
+    app.verify_job.as_ref().map(|j| j.lock().map(|g| !g.done).unwrap_or(false)).unwrap_or(false)
+}
+
+/// Every frame, whatever tab is shown: a check that ended refreshes the Home page's warning and, after an
+/// install, starts the shader step. (2026-12-04) Done while drawing the Install tab, the step never started
+/// when the player was on another tab -- or started under the game, opened meanwhile. With the game running
+/// it waits for the game to close.
+fn poll_verify(app: &mut App) {
+    // the install's end, likewise: the check starts whatever tab is shown
+    if let Some(job) = app.job.clone() {
+        let st = job.lock().map(|g| (g.done, g.error.is_none())).ok();
+        if let Some((true, ok)) = st {
+            if app.verify_after_install {
+                app.verify_after_install = false;
+                app.checks_at = None;   // re-check the game on the next frame
+                if ok {
+                    start_verify(app);
+                } else {
+                    app.shaders_after_verify = false;
+                }
             }
+        }
+    }
+    let Some(job) = app.verify_job.clone() else { return };
+    let (done, bad) = match job.lock() { Ok(g) => (g.done, g.error.is_some()), Err(_) => return };
+    if !done {
+        return;
+    }
+    if !app.verify_seen {
+        app.verify_seen = true;
+        app.checks_at = None;   // the Home page's warning follows the new result
+    }
+    if app.shaders_after_verify && app.game.is_none() {
+        app.shaders_after_verify = false;
+        if !bad {
+            start_shaders(app);
         }
     }
 }

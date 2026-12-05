@@ -205,7 +205,7 @@ static void fail_message(const char* path)
     fflush(stderr);
 #if defined(_WIN32)
     const char* quiet = getenv("PS3_NO_MSGBOX");
-    if (!(quiet && *quiet == '1')) MessageBoxA(NULL, msg, "inFAMOUS 2 port", MB_OK | MB_ICONERROR);
+    if (!(quiet && *quiet == '1')) MessageBoxA(NULL, msg, "Yakuza: Dead Souls port", MB_OK | MB_ICONERROR);
 #endif
 }
 

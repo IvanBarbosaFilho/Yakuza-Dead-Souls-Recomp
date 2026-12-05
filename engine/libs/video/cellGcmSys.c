@@ -4244,7 +4244,18 @@ static s32 gcm_flip_request(u32 bufferId, int in_fifo)
             while (s_vbl_ticks == s_last_flip_vbl && get_timestamp_ns() - t0 < 50000000ull) {
                 ppu_gcm_pump();
 #ifdef _WIN32
-                Sleep(0);
+                /* (Dead Souls 2026-12-04) 250 us asleep, as nanosleep on Linux. Sleep(0) returns at once when no
+                 * other thread wants the core: in every scene drawn faster than 60 fps the main thread spun up to
+                 * a whole frame here (title screen: the main thread's hottest code was this loop). A high
+                 * resolution waitable timer: Sleep(1) would be a whole ms late on the flip.
+                 * PS3_FLIP_WAIT_SPIN=1: Sleep(0), as before (A/B). */
+                static int spin = -1;
+                if (spin < 0) { const char* e = getenv("PS3_FLIP_WAIT_SPIN"); spin = e && *e == '1'; }
+                static __declspec(thread) HANDLE tm;
+                if (!spin && !tm) tm = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+                LARGE_INTEGER due; due.QuadPart = -2500;   /* 250 us, relative */
+                if (!spin && tm && SetWaitableTimer(tm, &due, 0, NULL, NULL, FALSE)) WaitForSingleObject(tm, INFINITE);
+                else Sleep(0);
 #else
                 struct timespec ts = { 0, 250000 }; nanosleep(&ts, NULL);
 #endif

@@ -299,6 +299,60 @@ static void sys_lwmutex_trylock(ppu_context* ctx)
     vm_write32(lwm + LWM_RECUR, 1);
     ctx->gpr[3] = 0;
 }
+/* DS_HEAPSTACK=1 (Dead Souls, 2026-12-03): the game's heap-stack allocator, seen from its lwmutex unlocks.
+ * Dead Souls' malloc (0x10768), free (0x107DC), push heap (0x10614) and pop heap (0x1069C) each run under the
+ * lwmutex of the heap manager at 0x0151A230 and unlock it at a fixed return address. The manager keeps one heap
+ * stack per thread: +0x1018 the main thread's id (slot 0), +0x1020 the slot count, +0x1028 + 8*i slot i's
+ * thread id, the stacks at +0x10A8 + i*0x1004 (word 0 = depth, entry d at +4 + 16*d: heap object). A thread
+ * not in the table uses the MAIN thread's stack (0x72954). The battle crash: a motion's load destination is
+ * also a live object of another kind -- two heaps hand out the same memory. Logs every thread that falls back
+ * to the main stack (once each), and each malloc/free inside DS_HEAPSTACK_LO..HI (default the motion area
+ * 619E0000..61C00000) with thread, slot, depth, heap object and caller. */
+static thread_local uint32_t t_hs_size;
+extern "C" void ds_heapstack_lock(ppu_context* ctx)
+{
+    if ((uint32_t)ctx->lr == 0x00010794u) t_hs_size = (uint32_t)ctx->gpr[31];   /* malloc 0x10768: r31 = size */
+}
+extern "C" void ds_heapstack_note(ppu_context* ctx)
+{
+    static int on = -1; static uint32_t lo, hi;
+    if (on < 0) { const char* e = getenv("DS_HEAPSTACK"); on = e && *e == '1';
+                  const char* l = getenv("DS_HEAPSTACK_LO"); const char* h = getenv("DS_HEAPSTACK_HI");
+                  lo = l ? (uint32_t)strtoul(l, 0, 16) : 0x619E0000u; hi = h ? (uint32_t)strtoul(h, 0, 16) : 0x61C00000u; }
+    if (!on) return;
+    const uint32_t lr = (uint32_t)ctx->lr;
+    const int kind = lr == 0x000107BCu ? 1 : lr == 0x00010830u ? 2 : lr == 0x00010678u ? 3 : lr == 0x000106DCu ? 4 : 0;
+    if (!kind) return;
+    const uint32_t mgr = 0x0151A230u;
+    const uint64_t tid = ctx->thread_id ? ctx->thread_id : 0x7FFFFFFEull;
+    const uint64_t main_id = vm_read64(mgr + 0x1018);
+    const uint32_t cnt = vm_read32(mgr + 0x1020);
+    int slot = -1;
+    if (tid == main_id) slot = 0;
+    else for (uint32_t i = 1; i < cnt && i < 32; i++) if (vm_read64(mgr + 0x1028 + 8 * i) == tid) { slot = (int)i; break; }
+    if (slot < 0) {
+        static uint64_t said[64]; static std::atomic<int> nsaid{0};
+        int seen = 0; const int n = nsaid.load(); for (int k = 0; k < n && k < 64; k++) if (said[k] == tid) { seen = 1; break; }
+        if (!seen) { const int k = nsaid.fetch_add(1); if (k < 64) said[k] = tid;
+            char b[600]; int o = snprintf(b, sizeof b, "[heapstack] thread %llu is not in the heap table (main %llu, %u slot(s):",
+                                          (unsigned long long)tid, (unsigned long long)main_id, cnt);
+            for (uint32_t i = 1; i < cnt && i < 32 && o < 560; i++) o += snprintf(b + o, sizeof b - o, " %llu", (unsigned long long)vm_read64(mgr + 0x1028 + 8 * i));
+            fprintf(stderr, "%s): it uses the main thread's heap stack (%s from %08X)\n", b,
+                    kind == 1 ? "malloc" : kind == 2 ? "free" : kind == 3 ? "push" : "pop", (uint32_t)vm_read64((uint32_t)ctx->gpr[1] + 0x90)); }
+    }
+    if (kind > 2) return;
+    const uint32_t ptr = (uint32_t)ctx->gpr[31];
+    const uint32_t size = kind == 1 ? t_hs_size : 0;
+    if (!(ptr < hi && ptr + (size ? size : 1) > lo) && size < 0x40000u) return;   /* in the window, or big */
+    const uint32_t st = mgr + 0x10A8 + (uint32_t)(slot < 0 ? 0 : slot) * 0x1004;
+    const uint32_t depth = vm_read32(st);
+    const uint32_t heap = depth < 0x100 ? vm_read32(st + 4 + 16 * depth) : 0;
+    static std::atomic<int> nlog{0};
+    if (nlog.fetch_add(1) < 20000)
+        fprintf(stderr, "[heapstack] %s %08X size %X tid %llu slot %d%s depth %u heap %08X (vt %08X) from %08X\n",
+                kind == 1 ? "malloc" : "free", ptr, size, (unsigned long long)tid, slot < 0 ? 0 : slot, slot < 0 ? " (FALLBACK)" : "",
+                depth, heap, heap ? vm_read32(heap) : 0, (uint32_t)vm_read64((uint32_t)ctx->gpr[1] + 0x90));
+}
 static void sys_lwmutex_unlock(ppu_context* ctx)
 {
     uint32_t lwm = (uint32_t)ctx->gpr[3];

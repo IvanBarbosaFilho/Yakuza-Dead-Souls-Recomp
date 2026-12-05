@@ -19,6 +19,7 @@ static int   s_mode = PL_OFF;
 static ULONG s_ids[5][PL_MAXCPU];
 static ULONG s_n[5];
 static __declspec(thread) int t_placed;
+static __declspec(thread) int t_role = -1;   /* this thread's role (ps3_host_place_role) */
 
 static const char* role_name(int r)
 {
@@ -236,6 +237,7 @@ void ps3_host_place_self(int role)
 {
     InitOnceExecuteOnce(&s_once, place_init, NULL, NULL);
     t_placed = 1;
+    t_role = role;
     if (role >= 0 && role <= 4) place_thread_knobs(role);
     if (s_mode == PL_OFF || role < 0 || role > 4) return;
     if (!s_n[role]) {
@@ -254,6 +256,8 @@ void ps3_host_place_self_once(int role)
 {
     if (!t_placed) ps3_host_place_self(role);
 }
+
+int ps3_host_place_role(void) { return t_role; }
 
 #else  /* !_WIN32 */
 #include <stdlib.h>
@@ -282,4 +286,5 @@ int ps3_host_core_scarce(void)
 }
 void ps3_host_place_self(int role) { (void)role; }
 void ps3_host_place_self_once(int role) { (void)role; }
+int ps3_host_place_role(void) { return -1; }
 #endif

@@ -1212,6 +1212,53 @@ static void nc_run_job(nc_worker* w, uint32_t dea)
         static _Atomic int n; if (n++ < 8) fprintf(stderr, "[nchain] job %08X (binary %08X) ended at pc %05X status %X\n", dea, bea, (unsigned)(c->pc & SPU_LS_MASK), c->status);
     }
 }
+/* ---- (Dead Souls, 2026-12-04) the PPU's job wait, native ----
+ * The game waits for a job by rereading its busy word (job + 0x10) up to 0x2000000 times (0xC647C and 24
+ * inlined copies, lift ppu_recomp_*.cpp): on the PS3 the PPU had a core of its own, here that spin is a host
+ * core (the main thread at ~88% at 60 fps) and, with the runner's naps, up to 1.5 ms late. The lifted loop
+ * now calls ds_job_wait(busy word's EA) between its checks (tools/ds_jobwait_native.py): the thread really
+ * sleeps (WaitOnAddress) until a job of the native chain ends (nc_job_ended), and first wakes the
+ * interpreter if it naps at a JTS (ds_nc_kick). Only while the native runner runs the chain (s_nc_state 1);
+ * otherwise, and with DS_JOBWAIT_NATIVE=0, it returns 0 and the loop spins as before. A job ended some other
+ * way (the emulated kernel after a hand-back) wakes it at the 2 ms timeout at worst. */
+void ds_nc_kick(void);                 /* below: ends the interpreter's nap at a JTS */
+#ifdef _WIN32
+#pragma comment(lib, "synchronization.lib")
+static volatile LONG s_nc_done_gen;
+static volatile LONG s_jw_n, s_jw_timeout, s_jw_fast;
+static volatile LONG s_jw_waiters;   /* PPU threads asleep in ds_job_wait: no wake syscall per job when 0 */
+static void nc_job_ended(void)
+{
+    InterlockedIncrement(&s_nc_done_gen);   /* full barrier: the waiter count below is read after it */
+    if (s_jw_waiters) WakeByAddressAll((PVOID)&s_nc_done_gen);
+}
+int ds_job_wait(uint32_t ea)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("DS_JOBWAIT_NATIVE"); on = !(e && *e == '0'); }
+    if (!on || s_nc_state != 1 || !vm_base || !ea) return 0;
+    const volatile uint32_t* w = (const volatile uint32_t*)(vm_base + ea);
+    InterlockedIncrement(&s_jw_waiters);   /* full barrier: counted before the generation is read */
+    LONG g = InterlockedCompareExchange(&s_nc_done_gen, 0, 0);   /* before the check: no lost wake */
+    if (*w == 0) { InterlockedDecrement(&s_jw_waiters); InterlockedIncrement(&s_jw_fast); return 1; }
+    ds_nc_kick();
+    InterlockedIncrement(&s_jw_n);
+    if (!WaitOnAddress((volatile VOID*)&s_nc_done_gen, &g, sizeof g, 2) && GetLastError() == ERROR_TIMEOUT)
+        InterlockedIncrement(&s_jw_timeout);
+    InterlockedDecrement(&s_jw_waiters);
+    static uint64_t t_last;
+    const uint64_t now = jr_qpc();
+    if (now - t_last > 5ull * s_qpf) {
+        if (t_last) fprintf(stderr, "[jobwait-native] 5 s: %ld sleeps (%ld ended by the 2 ms timeout), %ld found the job done\n",
+                            (long)s_jw_n, (long)s_jw_timeout, (long)s_jw_fast);
+        t_last = now; s_jw_n = s_jw_timeout = s_jw_fast = 0;
+    }
+    return 1;
+}
+#else
+static void nc_job_ended(void) { }
+int ds_job_wait(uint32_t ea) { (void)ea; return 0; }
+#endif
 static void* nc_worker_main(void* arg)
 {
     nc_worker* w = (nc_worker*)arg;
@@ -1221,6 +1268,7 @@ static void* nc_worker_main(void* arg)
         const uint32_t dea = s_nc_q[s_nc_qh++ % NC_QN];
         pthread_mutex_unlock(&s_nc_mu);
         nc_run_job(w, dea);
+        nc_job_ended();                     /* a PPU thread waiting on this job's busy word wakes (ds_job_wait) */
         pthread_mutex_lock(&s_nc_mu);
         if (--s_nc_inflight == 0) pthread_cond_broadcast(&s_nc_idle_cv);
         pthread_mutex_unlock(&s_nc_mu);
@@ -1234,6 +1282,10 @@ static inline uint64_t nc_cmd(uint32_t ea) { uint64_t v; __atomic_load(( uint64_
  * the command it is at, what it waits for (0 none, 1 guard, 2 JTS, 3 SYNC, 4 hand-back) and since when */
 static _Atomic uint32_t s_nc_ipc; static _Atomic int s_nc_iph; static _Atomic unsigned long long s_nc_iph_ms;
 static inline void nc_phase(uint32_t pc, int ph) { s_nc_ipc = pc; s_nc_iph = ph; s_nc_iph_ms = jr_ms_now(); }
+/* (2026-12-03) the last NC_HIST commands the interpreter decoded, for the stall report */
+#define NC_HIST 96
+typedef struct { uint32_t pc, lap, ms; uint64_t cmd; } nc_hist_t;
+static nc_hist_t s_nc_hist[NC_HIST]; static unsigned s_nc_hist_n;
 /* the chain interpreter: the SPU job-chain policy's walk of the command list, here. The PPU writes the list as
  * the chain goes: a JTS (or a NEXT to itself) is where the chain waits for the PPU's next command */
 /* ---- what the runner runs natively: only the job shapes the shadow executor verified (DS_SHADOW=1, 0 differing
@@ -1390,6 +1442,7 @@ static void nc_hand_back(uint32_t pc, const char* why, uint64_t cmd)
 }
 
 /* (2026-12-02) is a sub-chain (from pc to its RET) all commands and job shapes the runner runs? */
+static int s_nc_sub_trust;   /* DS_NC_SUB_TRUST=1 (test): a sub-chain's job shapes not verified do not stop it */
 static int nc_sub_ok(uint32_t pc, int depth)
 {
     if (depth > 8) return 0;
@@ -1399,17 +1452,91 @@ static int nc_sub_ok(uint32_t pc, int depth)
         if (hi == 0 && (lo == 0u || lo == 2u || lo == 0x12u || lo == 5u)) { pc += 8; continue; }
         if (hi == 0 && (lo & 7u) == 3u && lo >= 0x10000u) { if ((lo & ~7u) == pc) return 0; pc = lo & ~7u; continue; }
         if (hi == 0 && (lo & 7u) == 4u && lo >= 0x10000u) { if (!nc_sub_ok(lo & ~7u, depth + 1)) return 0; pc += 8; continue; }
-        if (hi == 0 && lo >= 0x10000u && !(lo & 0xFu)) { if (!nc_job_ok(lo)) return 0; pc += 8; continue; }
+        if (hi == 0 && lo >= 0x10000u && !(lo & 0xFu)) { if (!s_nc_sub_trust && !nc_job_ok(lo)) return 0; pc += 8; continue; }
         if (hi == 0 && (lo & 7u) == 6u && lo >= 0x10000u) {
             const uint32_t jl = lo & ~7u, nj = nc_be(jl), sz = nc_be(jl + 4), ea = nc_be(jl + 12);
             if (!nj || nj > NC_QN / 2 || sz < 0x40 || (sz & 0xF) || ea < 0x10000u || (ea & 0xF)) return 0;
-            for (uint32_t i = 0; i < nj; i++) if (!nc_job_ok(ea + i * sz)) return 0;
+            for (uint32_t i = 0; i < nj && !s_nc_sub_trust; i++) if (!nc_job_ok(ea + i * sz)) return 0;
             pc += 8; continue;
         }
         return 0;                                                                    /* a guard, a wait, anything else */
     }
     return 0;
 }
+
+/* (2026-12-03) a sub-chain the runner would not take: print what is in it (the first battle's CALL of 0150EAA0
+ * handed back and the title crashed right after, on Linux and Windows alike) */
+static void nc_sub_dump(uint32_t pc, int depth)
+{
+    for (int steps = 0; steps < 48 && depth < 3; steps++, pc += 8) {
+        const uint64_t c = nc_cmd(pc); const uint32_t hi = (uint32_t)(c >> 32), lo = (uint32_t)c;
+        if (hi == 0 && lo >= 0x10000u && !(lo & 0xFu)) {
+            const nc_shape s = nc_shape_of(lo);
+            fprintf(stderr, "[nchain]   %*s%08X: JOB %08X shape %08X:%X:%X:%X:%X:%X %s\n", depth * 2, "", pc, lo,
+                    s.bin, s.dl, s.io, s.out, s.stk, s.cache, nc_job_ok(lo) ? "ok" : "NOT VERIFIED");
+            continue;
+        }
+        if (hi == 0 && (lo & 7u) == 6u && lo >= 0x10000u) {
+            const uint32_t jl = lo & ~7u, nj = nc_be(jl), sz = nc_be(jl + 4), ea = nc_be(jl + 12);
+            fprintf(stderr, "[nchain]   %*s%08X: JOBLIST n=%u size=%X ea=%08X\n", depth * 2, "", pc, nj, sz, ea);
+            for (uint32_t i = 0; i < nj && i < 16 && sz >= 0x40 && ea >= 0x10000u; i++) {
+                const nc_shape s = nc_shape_of(ea + i * sz);
+                fprintf(stderr, "[nchain]   %*s  job %08X shape %08X:%X:%X:%X:%X:%X %s\n", depth * 2, "", ea + i * sz,
+                        s.bin, s.dl, s.io, s.out, s.stk, s.cache, nc_job_ok(ea + i * sz) ? "ok" : "NOT VERIFIED");
+            }
+            continue;
+        }
+        fprintf(stderr, "[nchain]   %*s%08X: %08X_%08X\n", depth * 2, "", pc, hi, lo);
+        if (hi == 0 && lo == 0x77u) return;
+        if (hi == 0 && (lo & 7u) == 4u && lo >= 0x10000u) nc_sub_dump(lo & ~7u, depth + 1);
+        if (hi == 0 && (lo & 7u) == 3u && lo >= 0x10000u) { pc = (lo & ~7u) - 8u; }
+    }
+}
+
+#ifdef _WIN32
+/* (Dead Souls, 2026-12-04) the JTS wait on Windows. The PPU replaces the JTS with this lap's next commands and
+ * then waits, spinning, for one of those jobs (the job wait at 0xC647C and its 24 copies). usleep(20) here is
+ * a spin below 2 ms of waiting and then the idle timer (ps3w_idle_sleep_ns: 0.5-1.5 ms per nap): a JTS
+ * replaced during a nap was seen up to ~1.5 ms late, the main thread spinning all along (title screen: 16-18 ms
+ * of job wait a second; 2 with no naps). Now a nap also ends when a PPU thread starts a job wait
+ * (ds_nc_kick, from ds_yield / ds_sleep_us on a PPU thread): the runner still sleeps when idle and answers in
+ * microseconds when it is needed. DS_NC_KICK=0: the plain usleep(20) (A/B). */
+static HANDLE s_nc_kick_ev;                 /* auto-reset: one waiter, the interpreter */
+static volatile LONG s_nc_napping;
+static int nc_kick_on(void) { static int on = -1; if (on < 0) { const char* e = getenv("DS_NC_KICK"); on = !(e && *e == '0'); } return on; }
+void ds_nc_kick(void)
+{
+    if (s_nc_napping && s_nc_kick_ev) SetEvent(s_nc_kick_ev);
+}
+static void nc_jts_nap(uint32_t pc, uint64_t c, uint64_t waited_ns)
+{
+    if (!nc_kick_on()) { usleep(20); return; }
+    /* DS_NC_SPIN_US: how long a JTS wait spins (SwitchToThread) before it naps. The PPU kicks the nap as soon as
+     * it starts waiting for a job (ds_job_wait / ds_yield / ds_sleep_us), so the spin only buys the microseconds
+     * of a wake-up, at the price of a busy core: at the title screen the interpreter spent ~21% of a core,
+     * mostly entering and leaving the kernel here. DS_NC_SPIN_US=2000: the spin of before (A/B). */
+    static long long spin_ns = -1;
+    if (spin_ns < 0) { const char* e = getenv("DS_NC_SPIN_US"); spin_ns = (e && *e) ? atoll(e) * 1000ll : 0ll; }   /* default 0: title screen 1.90 -> 1.73 cores, job wait 3.7 -> 4.2 ms/s */
+    if (waited_ns < (uint64_t)spin_ns) {    /* a short wait: spin, as usleep(20) did */
+        const uint64_t end = jr_qpc() + (uint64_t)s_qpf / 50000u;   /* 20 us */
+        while (jr_qpc() < end) SwitchToThread();
+        return;
+    }
+    static __declspec(thread) HANDLE tm;
+    if (!s_nc_kick_ev) s_nc_kick_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!tm) tm = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!s_nc_kick_ev || !tm) { usleep(20); return; }
+    LARGE_INTEGER due; due.QuadPart = -5000;   /* 500 us, the same naps as before */
+    InterlockedExchange(&s_nc_napping, 1);
+    if (nc_cmd(pc) == c && SetWaitableTimer(tm, &due, 0, NULL, NULL, FALSE)) {   /* not replaced meanwhile */
+        HANDLE hs[2] = { s_nc_kick_ev, tm };
+        WaitForMultipleObjects(2, hs, FALSE, INFINITE);
+    }
+    InterlockedExchange(&s_nc_napping, 0);
+}
+#else
+void ds_nc_kick(void) { }
+#endif
 
 static void* nc_interp_main(void* arg)
 {
@@ -1428,11 +1555,29 @@ static void* nc_interp_main(void* arg)
      * _RET): a sub-chain and back. Not run before, a CALL handed the chain back to the emulated kernel for
      * good -- and that kernel lost a wake-up 10 minutes later (heavy map freeze at 755 s, 2026-12-02). */
     uint32_t call_stack[16]; unsigned call_sp = 0;
+    unsigned trust_sp = 0;   /* DS_NC_SUB_TRUST: inside a sub-chain taken anyway (call depth >= this), no shape checks */
     const char* hb = getenv("DS_NATIVE_CHAIN_HANDBACK_S");     /* test: hand back after this many seconds */
     static int hb_done; const unsigned long long hb_at = (hb && !hb_done++) ? jr_ms_now() + (unsigned long long)(atof(hb) * 1000) : 0;
+    /* (2026-12-03) the command list is read a 128-byte line at a time, as the SPURS kernel DMAs it: the commands
+     * after a JOB come in with it, before the job runs. Read one command at a time, the end of a lap raced the
+     * PPU: the lap-end JOB ran on a worker at once, the PPU saw it done and rewrote the list (JTS in every slot)
+     * before the interpreter had read the NEXT after the JOB -- it then waited at a JTS nobody would replace
+     * (the Windows boot freeze: "JTS wait" at the slot after the lap-end job). The line is fetched again on
+     * entering another line, after a JTS changes and after the GUARD wait. DS_NC_LINE=0: one command at a time. */
+    static int line_on = -1; if (line_on < 0) { const char* e = getenv("DS_NC_LINE"); line_on = !(e && *e == '0'); }
+    uint32_t lbase = 1u; uint64_t lcmd[16];
     for (;;) {
-        const uint64_t c = nc_cmd(pc); const uint32_t hi = (uint32_t)(c >> 32), lo = (uint32_t)c;
+        uint64_t c;
+        if (line_on) {
+            if ((pc & ~0x7Fu) != lbase) { lbase = pc & ~0x7Fu; for (unsigned k = 0; k < 16; k++) lcmd[k] = nc_cmd(lbase + 8u * k); }
+            c = lcmd[(pc & 0x7Fu) >> 3];
+        } else c = nc_cmd(pc);
+        const uint32_t hi = (uint32_t)(c >> 32), lo = (uint32_t)c;
         s_nc_ipc = pc;
+        {   /* the stall report's history: every command decoded (pc, command, laps passed) */
+            const unsigned k = s_nc_hist_n++ % NC_HIST;
+            s_nc_hist[k].pc = pc; s_nc_hist[k].cmd = c; s_nc_hist[k].lap = (uint32_t)s_nc_gpass; s_nc_hist[k].ms = (uint32_t)jr_ms_now();
+        }
         if (hi == 0 && (lo & 0xFu) == 0xFu && lo >= 0x10000u) {                   /* GUARD */
             if ((lo & ~0xFu) != s_nc_guard) { nc_hand_back(pc, "another guard", c); return NULL; }
             if (hb_at && jr_ms_now() >= hb_at) { nc_hand_back(pc, "test hand-back", c); return NULL; }
@@ -1447,12 +1592,19 @@ static void* nc_interp_main(void* arg)
             s_nc_gpass++;
             pthread_mutex_unlock(&s_nc_mu);
             nc_phase(pc, 0);
+            lbase = 1u;   /* the PPU wrote this lap's commands while the chain waited: fetch the line again */
             pc += 8; continue;
         }
         if ((hi == 8 && lo == 0x12) || (hi == 0 && (lo & 7u) == 3u && (lo & ~7u) == pc)) {   /* JTS / NEXT self: wait */
             nc_phase(pc, 2);
+#ifdef _WIN32
+            { const uint64_t j0 = jr_qpc();
+              while (nc_cmd(pc) == c) nc_jts_nap(pc, c, jr_ns(jr_qpc() - j0)); }
+#else
             while (nc_cmd(pc) == c) usleep(20);
+#endif
             nc_phase(pc, 0);
+            lbase = 1u;   /* the JTS was replaced: fetch the line again (the PPU wrote what follows it first) */
             continue;
         }
         if (hi == 0 && (lo & 7u) == 3u && lo >= 0x10000u) { pc = lo & ~7u; continue; }           /* NEXT */
@@ -1471,19 +1623,33 @@ static void* nc_interp_main(void* arg)
             /* the whole sub-chain must be runnable before it starts: a hand-back INSIDE it would leave the
              * emulated kernel in a sub-chain it never called (its RET then has nowhere to go -- the freeze of
              * 2026-12-02 at 199 s). Not runnable: hand back AT the CALL, so the kernel makes the whole call. */
-            if (!nc_sub_ok(lo & ~7u, 0)) { nc_hand_back(pc, "sub-chain with a job shape not verified", c); return NULL; }
+            if (!nc_sub_ok(lo & ~7u, 0)) {
+                static uint32_t dumped[8]; static unsigned ndumped; unsigned d = 0; int first = 0;
+                for (; d < ndumped; d++) if (dumped[d] == (lo & ~7u)) break;
+                if (d == ndumped && ndumped < 8) {   /* once per sub-chain: it is called every lap */
+                    dumped[ndumped++] = lo & ~7u; first = 1;
+                    fprintf(stderr, "[nchain] sub-chain at %08X not runnable (CALL at %08X, call depth %u); its commands:\n", lo & ~7u, pc, call_sp);
+                    nc_sub_dump(lo & ~7u, 0);
+                }
+                static int trust = -1; if (trust < 0) { const char* e = getenv("DS_NC_SUB_TRUST"); trust = e && *e == '1'; }
+                int run = 0;
+                if (trust) { s_nc_sub_trust = 1; run = nc_sub_ok(lo & ~7u, 0); s_nc_sub_trust = 0; }
+                if (!run) { nc_hand_back(pc, "sub-chain with a job shape not verified", c); return NULL; }
+                if (first) fprintf(stderr, "[nchain] DS_NC_SUB_TRUST: the sub-chain at %08X runs natively anyway\n", lo & ~7u);
+                if (!trust_sp) trust_sp = call_sp + 1u;
+            }
             call_stack[call_sp++] = pc + 8u; pc = lo & ~7u;
             static int said; if (!said++) fprintf(stderr, "[nchain] CALL of a sub-chain at %08X: run natively\n", pc);
             continue;
         }
         if (hi == 0 && lo == 0x77u) {                                                              /* RET */
             if (!call_sp) { nc_hand_back(pc, "RET with no CALL", c); return NULL; }
-            pc = call_stack[--call_sp]; continue;
+            pc = call_stack[--call_sp]; if (call_sp < trust_sp) trust_sp = 0; continue;
         }
         if (hi == 0 && lo == 5u) { s_nc_flush_gen++; pc += 8; continue; }                          /* FLUSH */
         if (hi == 0 && lo == 0u) { pc += 8; continue; }                                            /* NOP */
         if (hi == 0 && lo >= 0x10000u && !(lo & 0xFu)) {                                           /* JOB */
-            if (!nc_job_ok(lo)) { nc_hand_back(pc, "job shape not verified", c); return NULL; }
+            if (!trust_sp && !nc_job_ok(lo)) { nc_hand_back(pc, "job shape not verified", c); return NULL; }
             pthread_mutex_lock(&s_nc_mu);
             s_nc_q[s_nc_qt++ % NC_QN] = lo; s_nc_inflight++; pthread_cond_signal(&s_nc_q_cv);
             pthread_mutex_unlock(&s_nc_mu);
@@ -1493,7 +1659,7 @@ static void* nc_interp_main(void* arg)
             /* CellSpursJobList: u32 numJobs, u32 sizeOfJob, u64 eaJobList */
             const uint32_t jl = lo & ~7u, nj = nc_be(jl), sz = nc_be(jl + 4), ea = nc_be(jl + 12);
             int ok = nj && nj <= NC_QN / 2 && sz >= 0x40 && !(sz & 0xF) && ea >= 0x10000u && !(ea & 0xF);
-            for (uint32_t i = 0; ok && i < nj; i++) ok = nc_job_ok(ea + i * sz);
+            for (uint32_t i = 0; ok && !trust_sp && i < nj; i++) ok = nc_job_ok(ea + i * sz);
             if (!ok) { nc_hand_back(pc, "job list with a shape not verified", c); return NULL; }
             pthread_mutex_lock(&s_nc_mu);
             for (uint32_t i = 0; i < nj; i++) { s_nc_q[s_nc_qt++ % NC_QN] = ea + i * sz; s_nc_inflight++; }
@@ -1530,6 +1696,12 @@ static void* nc_stat_main(void* arg)
                 for (uint32_t k = 0; k < 48; k++) { const uint64_t x = nc_cmd(s_nc_start + 8u * k);
                     fprintf(stderr, "%s%08X_%08X", k % 6 ? " " : "\n[nchain]   ", (uint32_t)(x >> 32), (uint32_t)x); }
                 fprintf(stderr, "\n");
+                {   /* the commands it decoded last, oldest first (the interpreter is parked: the ring is still) */
+                    const unsigned n = s_nc_hist_n, m = n < NC_HIST ? n : NC_HIST, now = (uint32_t)jr_ms_now();
+                    fprintf(stderr, "[nchain] STALL: the last %u commands decoded (pc cmd lap age-ms):\n", m);
+                    for (unsigned i = n - m; i != n; i++) { const nc_hist_t* h = &s_nc_hist[i % NC_HIST];
+                        fprintf(stderr, "[nchain]   %08X %08X_%08X lap %u -%u\n", h->pc, (uint32_t)(h->cmd >> 32), (uint32_t)h->cmd, h->lap, now - h->ms); }
+                }
             }
         }
         s_nc_jobs = s_nc_bad = s_nc_bin_loads = s_nc_job_ns = s_nc_wait_ns = s_nc_cpu_ns = s_nc_native = 0;

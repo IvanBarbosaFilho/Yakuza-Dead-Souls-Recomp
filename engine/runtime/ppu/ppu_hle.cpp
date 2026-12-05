@@ -555,8 +555,14 @@ static void ps3_hle_call_body(uint32_t nid, ppu_context* ctx)
 extern "C" void kz_sp_add_nid(uint32_t nid, double dt);
 extern "C" int kz_sp_enabled(void);
 extern "C" double kz_sp_clock(void);
+extern "C" void ds_heapstack_note(ppu_context* ctx);   /* ppu_sysprx.cpp: DS_HEAPSTACK=1 */
+extern "C" void ds_heapstack_lock(ppu_context* ctx);
+extern "C" void ds_allocmap_event(ppu_context* ctx);   /* ppu_loader.cpp: DS_ALLOCMAP=1 (the lift's allocator wrappers) */
 extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
 {
+    if (nid == 0xD5A1A11Cu) { ds_allocmap_event(ctx); return; }   /* not a real NID: patch_allocmap.py's wrappers */
+    if (nid == 0x1BC200F4u) ds_heapstack_note(ctx);   /* sys_lwmutex_unlock, wherever it is served */
+    else if (nid == 0x1573DC3Fu) ds_heapstack_lock(ctx);   /* sys_lwmutex_lock: the malloc size */
     /* KZ_MGTRACE=1: every import call a minigame PRX makes (return address in 0x02600000..0x04200000),
      * with its arguments and result -- the minigames' bring-up. */
     static int s_mgt = -1;

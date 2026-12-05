@@ -522,12 +522,22 @@ unsigned long long ds_us_now(void)
     QueryPerformanceCounter(&c);
     return (unsigned long long)(c.QuadPart / f.QuadPart) * 1000000ull + (unsigned long long)(c.QuadPart % f.QuadPart) * 1000000ull / (unsigned long long)f.QuadPart;
 }
-void ds_yield(void) { SwitchToThread(); }
+#include "../platform/host_place.h"
+void ds_nc_kick(void);                 /* spu_jobrec.c: end the chain interpreter's nap at a JTS */
+/* a PPU thread that yields or sleeps here is in a job wait (0xC647C and its copies): the interpreter must be
+ * awake to run the job it waits for (spu_jobrec.c nc_jts_nap) */
+static void ds_ppu_waits(void)
+{
+    const int r = ps3_host_place_role();
+    if (r == PS3_PLACE_MAIN || r == PS3_PLACE_PPU) ds_nc_kick();
+}
+void ds_yield(void) { ds_ppu_waits(); SwitchToThread(); }
+int ps3w_idle_sleep_ns(uint64_t ns);   /* runtime/platform/win32_posix_min.c */
 void ds_sleep_us(unsigned us)
 {   /* below a millisecond: yield until it passed (Windows sleeps whole ticks) */
+    ds_ppu_waits();
     if (us >= 1000u) { Sleep(us / 1000u); return; }
-    const unsigned long long t0 = ds_us_now();
-    while (ds_us_now() - t0 < us) SwitchToThread();
+    ps3w_idle_sleep_ns((uint64_t)us * 1000ull);   /* spins, or sleeps for real once the thread is idle (win32_posix_min.c) */
 }
 void ds_timer_slack_1us(void) { }
 #else

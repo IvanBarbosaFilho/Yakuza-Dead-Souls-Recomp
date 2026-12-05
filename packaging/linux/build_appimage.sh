@@ -12,7 +12,7 @@ APP=$OUT/AppDir
 rm -rf "$APP"; mkdir -p "$APP/usr/bin" "$APP/usr/lib" "$APP/usr/libexec" "$APP/usr/share/kenzan" "$APP/usr/share/licenses"
 
 echo "== launcher"
-( cd "$D/launcher" && cargo build --release 2>&1 | tail -1 )
+( cd "$D/launcher" && RUSTFLAGS="--remap-path-prefix=$HOME=~" cargo build --release 2>&1 | tail -1 )   # no home path in the binary
 cp "$D/launcher/target/release/deadsouls-launcher" "$APP/usr/bin/"
 
 echo "== engine, modules, executables"
@@ -98,6 +98,7 @@ EOF
 cp "$D/packaging/linux/deadsouls.png" "$APP/kenzan.png"
 ln -sf kenzan.png "$APP/.DirIcon"
 cp "$D/launcher/assets/OFL-ShipporiMincho.txt" "$APP/usr/share/licenses/"
+cp "$D"/packaging/licenses/* "$APP/usr/share/licenses/"   # engine, glslang, SPIRV-Tools, ImGui, SMAA...
 
 echo "== AppImage"
 RUNTIME=$OUT/runtime-x86_64

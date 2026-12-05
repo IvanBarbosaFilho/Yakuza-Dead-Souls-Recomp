@@ -16,7 +16,7 @@
 #include <unistd.h>
 #endif
 
-#define ABOUT_PROJECT_URL "https://github.com/SamiEnazi/infamous2-port"
+#define ABOUT_PROJECT_URL "https://github.com/IvanBarbosaFilho/Yakuza-Dead-Souls-Recomp"
 
 static std::mutex s_about_lock;
 static AboutFile  s_about;               /* the list as last read (under s_about_lock) */
