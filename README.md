@@ -97,6 +97,15 @@ Install tab says which (the full list is in `work/logs/game_check.txt`). An encr
 - **Any controller, plug and play,** or keyboard and mouse. You can remap every button.
 - **An in-game settings menu,** a frame-rate counter and the original PS3 look on a key.
 - **Saves** in the port's folder, in the PS3's own format.
+- **Cheats and accessibility options** (F2 → Cheats), all off by default:
+  - combat: god mode, one-hit kills, a damage multiplier, infinite Heat, infinite ammo with no reloading,
+    infinite items;
+  - progress: lots of money, max level on the next kill, infinite ability points;
+  - accessibility: automatic QTEs, and holding a button instead of mashing it.
+
+  Money, EXP and ability points changed this way are real: the game writes them into your save the next time it
+  saves. Copy your saves first if you want to keep a clean game. A boss stops at 1 HP even with one-hit kills,
+  because that is how the game starts its finishing scene.
 
 ### Keys
 
