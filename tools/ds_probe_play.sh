@@ -20,11 +20,12 @@ if [ -f "$PGO" ] && [ "${KZ_FPS:-60}" = 60 ]; then
   export PS3_GAME_MODULE=$D/$PGO LLVM_PROFILE_FILE=$OUT/cur.profraw; echo "instrumented module: call counters at each F7"; fi
 DS_CHEATS_PROBE=1 env -u IN_NIX_SHELL ./run.sh "$@"
 sleep 3
-if ! ls "$OUT"/perf-*.data >/dev/null 2>&1; then kill $sp 2>/dev/null; echo "the game did not start (see the run.sh line above)"; exit 1; fi
+# the probe hooks' own records (cheats.cpp) and the game's log: kept even without perf samples
+cp work/logs/last_run_err.txt "$OUT/game_err.txt" 2>/dev/null
+for b in work/logs/probe_*.bin work/logs/probe_ent.txt work/logs/probe_ped.txt work/logs/probe_lod.txt; do [ -f "$b" ] && mv "$b" "$OUT/"; done
+if ! ls "$OUT"/perf-*.data >/dev/null 2>&1; then kill $sp 2>/dev/null; echo "no perf samples (perf missing, or the game did not start): probe logs kept in $OUT"; exit 1; fi
 wait $sp
-cp work/logs/last_run_err.txt "$OUT/game_err.txt"
 cp work/logs/probe_funcmap.txt "$OUT/" 2>/dev/null || echo "no function map (F7 was never pressed?)"
-for b in work/logs/probe_*.bin work/logs/probe_ent.txt work/logs/probe_ped.txt; do [ -f "$b" ] && mv "$b" "$OUT/"; done   # probe hooks' own records (cheats.cpp)
 data=$(ls "$OUT"/perf-*.data 2>/dev/null | head -1)
 if [ -n "$data" ] && [ -f "$OUT/probe_funcmap.txt" ]; then
   python3 -I tools/ds_probe_report.py "$data" "$OUT/game_err.txt" "$OUT/probe_funcmap.txt" > "$OUT/report.txt" 2>&1

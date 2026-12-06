@@ -123,7 +123,8 @@ if(MSVC)
 else()
     target_compile_options(${PROJECT_NAME} PRIVATE -include "${PS3RECOMP_DIR}/runtime/module/ps3_module_vars.h")
     # Linux: the game module (a .so) binds the engine functions it calls against the exe
-    target_link_options(${PROJECT_NAME} PRIVATE -rdynamic)
+    # --build-id: perf finds the right symbols for an old recording after a rebuild (2026-12-06)
+    target_link_options(${PROJECT_NAME} PRIVATE -rdynamic -Wl,--build-id)
     target_link_libraries(${PROJECT_NAME} PRIVATE ${CMAKE_DL_LIBS})
 endif()
 

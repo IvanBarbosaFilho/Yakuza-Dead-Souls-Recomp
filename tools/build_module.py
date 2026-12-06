@@ -468,7 +468,7 @@ def main():
         cmd = [ld] + flavor + ["@" + rsp]
     else:
         args = ["-shared", "-o", dst, "--hash-style=gnu", "-z", "now", "-z", "noexecstack", "--gc-sections",
-                "--icf=all", "-soname", MODULE_FILE["linux"]]
+                "--icf=all", "--build-id", "-soname", MODULE_FILE["linux"]]   # build-id: perf keeps old recordings readable
         if a.pgo == "gen":
             args += pgo_runtime_linux(bindir)
         with open(rsp, "w", encoding="utf-8") as f:
