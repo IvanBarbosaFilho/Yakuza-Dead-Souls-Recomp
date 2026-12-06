@@ -92,6 +92,10 @@ Install tab says which (the full list is in `work/logs/game_check.txt`). An encr
 - **60 FPS** for the whole game, at its original speed, with the [community frame-rate patch](#credits) built in.
   Or **30 FPS**, as on the PS3, for lighter PCs (*Frame rate* in the launcher's settings, or the *Low* preset): it
   uses less CPU (about a quarter less on the title screen).
+- **Fewer pedestrians for lighter PCs:** *Pedestrians* (Normal / Reduced / Minimal) in the launcher's Performance
+  page and in F2. Crowded streets cost about a CPU core less on Minimal. The default and the Standard and High
+  presets use Reduced, the Low preset Minimal. A change shows at the next area you enter.
+- **Smooth 60 FPS while the game loads:** models and enemies streaming in no longer drop the game to 30 FPS.
 - **Native 1080p and up:** internal resolution 720p / 1080p / 1440p / 4K, with SMAA or FXAA, MSAA, sharpening
   and anisotropic filtering.
 - **Any controller, plug and play,** or keyboard and mouse. You can remap every button.
