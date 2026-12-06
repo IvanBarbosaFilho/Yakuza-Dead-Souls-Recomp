@@ -155,8 +155,15 @@ static u32 eng_shres_kq(u32 location, u32 offset, u32 w, u32 h)
 /* eng_current_target_set, before it looks colour target A up: a depth-only
  * square pass registers its address (see the top). Cheap: a few compares
  * per draw, and only while the feature is above 1x. */
+/* (2026-12-06) the [delta] line's shadow share: which shadow-map size the current target set draws
+ * into (0 = not a shadow pass), by the same shape rule as below but at any PS3RECOMP_SHADOW_RES */
+static u32 s_shcnt_cur, s_dpo_cur;   /* s_dpo_cur: colour writes off = a depth-only pass: its target w<<16|h, else 0 */
 static void eng_shres_detect(const rsx_dsp_surface* sf, u32 sel)
 {
+    s_dpo_cur = rsx_dsp_reg(&g.rsx, M_COLOR_MASK) == 0 ? (sf->clip_w << 16 | (sf->clip_h & 0xFFFFu)) : 0u;
+    s_shcnt_cur = (sf->color_offset[sel] == sf->zeta_offset && sf->color_location[sel] == sf->zeta_location &&
+                   sf->clip_w == sf->clip_h && sf->clip_w >= 512u && sf->clip_w <= 2048u &&
+                   rsx_dsp_reg(&g.rsx, M_COLOR_MASK) == 0) ? sf->clip_w : 0u;
     if (__builtin_expect(__atomic_load_n(&s_shres_q, __ATOMIC_RELAXED) <= 4, 1)) return;
     if (sf->color_offset[sel] != sf->zeta_offset || sf->color_location[sel] != sf->zeta_location) return;
     const u32 w = sf->clip_w, h = sf->clip_h;

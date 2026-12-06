@@ -5016,7 +5016,7 @@ static void vk_cb_present(void* ud, u32 buffer_id)
           s_g.draws = 0;
           if (vk_window_ready()) vk_present_window();
           else {
-              if (!s_vk.windowed) vk_gprof_note_present();   /* (Dead Souls) GPU profiler without a window */
+              if (!s_vk.windowed) { vk_gprof_note_present(); vk_mg_frame(); }   /* (Dead Souls) GPU profiler / merge stats without a window */
               vk_batch_flush();
               /* minimized, or (Dead Souls) no window at all (PS3RECOMP_VK_WINDOW=0, background tests):
                * keep the game's pace -- the menu flipped ~90 times a second windowless */

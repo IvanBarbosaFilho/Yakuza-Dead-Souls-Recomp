@@ -1241,11 +1241,17 @@ unsigned long long ps3_ms_now(void)
 #endif
 }
 
-static u32 s_sema_offset = 0;   /* NV406E semaphore offset (label window) */
+/* (2026-12-06) read by every SPU PUT (gcm_note_spu_put -> gcm_sema_kick_if): a cache line of their own.
+ * They used to share lines with s_gcm_fifo_lock / s_walk_bytes (the walker's) and s_spu_blk_w (every PUT
+ * writes it): ~1.2% of all samples in the heavy map went to those loads. */
+static struct { int live; u32 offset; HANDLE kick_ev; } __attribute__((aligned(64))) s_spuput_ro_ = { 0, 0, NULL };
+#define s_sema_live   (s_spuput_ro_.live)
+#define s_sema_offset (s_spuput_ro_.offset)
+#define s_gcm_kick_ev (s_spuput_ro_.kick_ev)
 static int s_sema_blocked_pass = 0;   /* this drain stopped on a semaphore acquire */
 static int s_win_open;            /* (GCM_RECYCLE_WINDOW) the title's `end` is clipped */
 static u32 s_win_real_end;        /* its real `end` (ctx + 4) while clipped */
-static int s_sema_live = 0;           /* the LAST drain pass ended on one (see cellGcm_drain_sema_blocked) */
+/* s_sema_live (above, its own line): the LAST drain pass ended on one (see cellGcm_drain_sema_blocked) */
 static uint64_t s_ft_sema_t0;          /* PS3_FTRACE: when the walker began waiting on the current acquire */
 /* (critic) what the frame clock's idle wait may end early on -- written by the
  * draining thread at the end of each pass, read by the same thread in
@@ -2141,8 +2147,9 @@ static void gcm_ref_push_at(u32 v, u32 getoff);
  * a mapped IO range is a candidate pushbuffer; the one that ends just short of
  * `put` is the block the RSX is actually being pointed at. */
 #define GCM_SPU_BLK_N 16
-static struct { u32 io_start, io_end; } s_spu_blk[GCM_SPU_BLK_N];
-static int s_spu_blk_w = 0;
+static struct { struct { u32 io_start, io_end; } b[GCM_SPU_BLK_N]; int w; } __attribute__((aligned(64))) s_spublk_;   /* (2026-12-06) its own lines: written by every PUT */
+#define s_spu_blk   (s_spublk_.b)
+#define s_spu_blk_w (s_spublk_.w)
 
 /* EA -> IO through the mapping list (range lookup; the by-ea helper is exact). */
 static u32 gcm_ea2io_range(u32 ea, u32* room)
@@ -2425,7 +2432,7 @@ static void gcm_rsx_process_fifo_unlocked(void);
  * 16 ms tick per fence was ~0.75 s/frame (the 2 FPS intro). The walker (and
  * the D3D12 backend it feeds) stays on the present thread -- running it from
  * the polling game thread killed the process silently. */
-static HANDLE s_gcm_kick_ev = NULL;
+/* s_gcm_kick_ev: above, with s_sema_live (its own cache line) */
 void* cellGcm_fifo_kick_event(void)
 {
     if (!s_gcm_kick_ev) s_gcm_kick_ev = CreateEventA(NULL, FALSE, FALSE, NULL);

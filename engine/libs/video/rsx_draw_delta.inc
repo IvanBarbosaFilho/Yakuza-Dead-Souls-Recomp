@@ -151,6 +151,8 @@ static struct {
      * texture-mask cache hits / key memo hits */
     u64 ptw[3], ptu[5], pts, pti;
     u64 vx[DLP_N][3], ts[DLP_N][2], pk[DLP_N][3];
+    u64 shd[3];                           /* (2026-12-06) draws into shadow maps of 512 / 1024 / 2048 (s_shcnt_cur) */
+    u32 dpo_shape[6]; u64 dpo_n[6], dpo_other;   /* depth-only draws by target shape (s_dpo_cur) */
 } s_dlc;
 
 static inline u64 dl_tsc(void) { return __builtin_ia32_rdtsc(); }
@@ -381,6 +383,12 @@ static int dl_consts_ok(u32 prim)
 static void dl_count(u32 use, int why)
 {
     s_dlc.draws++;
+    if (s_shcnt_cur) s_dlc.shd[s_shcnt_cur >= 2048u ? 2 : s_shcnt_cur >= 1024u ? 1 : 0]++;
+    if (s_dpo_cur) {
+        u32 i = 0;
+        while (i < 6u && s_dlc.dpo_n[i] && s_dlc.dpo_shape[i] != s_dpo_cur) i++;
+        if (i < 6u) { s_dlc.dpo_shape[i] = s_dpo_cur; s_dlc.dpo_n[i]++; } else s_dlc.dpo_other++;
+    }
     if (why >= 0) { s_dlc.why[why]++; s_dlc.full++; return; }
     if ((use & DL_STATE) == DL_STATE) s_dlc.state++; else s_dlc.partial++;
     if (use & DL_CONSTS) s_dlc.consts++;
@@ -666,7 +674,7 @@ static void dl_frame_report_ex(int final)
     const double us = s_dlc.timed && tpns > 0.0 ? (double)s_dlc.ticks / tpns / 1000.0 / (double)s_dlc.timed : 0.0;
     const u32 frames = g.frames - s_dlc.frame0;
     const double sec = (double)(now - s_dlc.ns0) / 1e9;
-    char line[900];
+    char line[1400];
     int k;
     if (s_dl_on > 0) {
         const double d = s_dlc.draws ? 100.0 / (double)s_dlc.draws : 0.0;
@@ -684,6 +692,15 @@ static void dl_frame_report_ex(int final)
                      s_dlc.why[DLW_TABLES] * d, s_dlc.why[DLW_SURF] * d, s_dlc.why[DLW_CATCHALL] * d,
                      cp ? " (registers" : "", cp ? ca : "", us);
         if (cp && k > 0 && k < (int)sizeof line - 2) k += snprintf(line + k, sizeof line - (size_t)k, ")");
+        if (k > 0 && k < (int)sizeof line - 120) {   /* (2026-12-06) the shadow passes' share */
+            const double fr = frames ? (double)frames : 1.0;
+            k += snprintf(line + k, sizeof line - (size_t)k, "; shadow casters %.0f/frame (maps 512: %.0f, 1024: %.0f, 2048: %.0f)",
+                          (double)(s_dlc.shd[0] + s_dlc.shd[1] + s_dlc.shd[2]) / fr, s_dlc.shd[0] / fr, s_dlc.shd[1] / fr, s_dlc.shd[2] / fr);
+            k += snprintf(line + k, sizeof line - (size_t)k, "; depth-only");
+            for (u32 i = 0; i < 6u && s_dlc.dpo_n[i] && k > 0 && k < (int)sizeof line - 40; i++)
+                k += snprintf(line + k, sizeof line - (size_t)k, " %ux%u:%.0f", s_dlc.dpo_shape[i] >> 16, s_dlc.dpo_shape[i] & 0xFFFFu, s_dlc.dpo_n[i] / fr);
+            if (s_dlc.dpo_other && k > 0 && k < (int)sizeof line - 30) k += snprintf(line + k, sizeof line - (size_t)k, " other:%.0f", s_dlc.dpo_other / fr);
+        }
         if (s_dl_verify && k > 0 && k < (int)sizeof line - 40)
             k += snprintf(line + k, sizeof line - (size_t)k, "; verify: %llu differences", (unsigned long long)s_dlc.vdiff);
         /* (renderer port) the target registers whose values change most */
