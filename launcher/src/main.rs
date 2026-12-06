@@ -854,6 +854,9 @@ fn performance(ui: &mut egui::Ui, s: &mut Settings) {
         row(ui, "FPS", "60 is recommended (the community 60 FPS patch). 30 is the game as shipped.", |ui| {
             combo(ui, "fps", config::FPS_MODES, &mut s.fps)
         });
+        row(ui, "Pedestrians", "How many people walk the streets. Fewer is lighter on the CPU and GPU in crowded streets. Also in the game's F2 menu.", |ui| {
+            combo(ui, "ped", config::PED_MODES, &mut s.pedestrians)
+        });
         if s.fps == "120" {
             egui::Frame::new()
                 .fill(Color32::from_rgba_unmultiplied(0x60, 0x48, 0x10, 60))

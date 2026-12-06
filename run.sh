@@ -27,6 +27,9 @@ EBOOT=$W/EBOOT.elf; export PS3_VFS_ROOT=${PS3_VFS_ROOT:-$D/game}
 # is the default when KZ_FPS is not given
 export KZ_INI=$D/deadsouls.ini
 if [ -z "${KZ_FPS:-}" ] && [ -f "$KZ_INI" ]; then KZ_FPS=$(sed -n 's/^fps=\([0-9]*\).*/\1/p' "$KZ_INI" | tail -1); fi
+# pedestrians= (the launcher's Performance page; the game's F2 menu changes it live): normal / reduced / minimal
+if [ -z "${DS_PEDESTRIANS:-}" ] && [ -f "$KZ_INI" ]; then DS_PEDESTRIANS=$(sed -n 's/^pedestrians=\([a-z]*\).*/\1/p' "$KZ_INI" | tail -1); fi
+export DS_PEDESTRIANS=${DS_PEDESTRIANS:-reduced}   # (2026-12-06) the launcher's default too
 export KZ_FPS=${KZ_FPS:-60}   # (2026-11-27) 60, as documented below: with no ini setting it fell to 30
 # the controls (input.toml: the launcher's Controls tab and the in-game F2 > Controls both edit it)
 export PS3_INPUT_MAP=${PS3_INPUT_MAP-$D/input.toml}

@@ -44,6 +44,11 @@ pub const FPS_MODES: &[Choice] = &[
     Choice { value: "60", label: "60 FPS" },
     Choice { value: "30", label: "30 FPS (as on the PS3, lighter)" },
 ];
+pub const PED_MODES: &[Choice] = &[
+    Choice { value: "normal", label: "Normal" },
+    Choice { value: "reduced", label: "Reduced" },
+    Choice { value: "minimal", label: "Minimal" },
+];
 pub const RUMBLE_MODES: &[Choice] = &[
     Choice { value: "0", label: "Off" },
     Choice { value: "1", label: "On (experimental)" },
@@ -71,6 +76,7 @@ pub struct Settings {
     pub sharpen: f32,
     pub aniso: String,
     pub fps: String,
+    pub pedestrians: String,
     pub rumble: String,
     pub input_mode: String,
 }
@@ -87,6 +93,7 @@ impl Default for Settings {
             sharpen: 0.3,
             aniso: "16".into(),
             fps: "60".into(),
+            pedestrians: "reduced".into(),
             rumble: "0".into(),
             input_mode: "both".into(),
         }
@@ -103,13 +110,14 @@ pub struct Preset {
 pub const PRESETS: &[Preset] = &[
     Preset {
         name: "Low",
-        about: "For modest PCs: 720p, original shadows, FXAA, 30 FPS.",
+        about: "For modest PCs: 720p, original shadows, FXAA, 30 FPS, few pedestrians.",
         apply: |s| {
             s.resolution = "720p".into();
             s.shadows = "1".into();
             s.msaa = "off".into();
             s.aa = "fxaa".into();
             s.fps = "30".into();
+            s.pedestrians = "minimal".into();
         },
     },
     Preset {
@@ -121,6 +129,7 @@ pub const PRESETS: &[Preset] = &[
             s.msaa = "off".into();
             s.aa = "smaa".into();
             s.fps = "60".into();
+            s.pedestrians = "reduced".into();
         },
     },
     Preset {
@@ -132,6 +141,7 @@ pub const PRESETS: &[Preset] = &[
             s.msaa = "2".into();
             s.aa = "smaa".into();
             s.fps = "60".into();
+            s.pedestrians = "reduced".into();
         },
     },
 ];
@@ -170,6 +180,7 @@ impl Settings {
         pick("shadows", SHADOW_MODES, &mut s.shadows);
         pick("aniso", ANISO_MODES, &mut s.aniso);
         pick("fps", FPS_MODES, &mut s.fps);
+        pick("pedestrians", PED_MODES, &mut s.pedestrians);
         pick("rumble", RUMBLE_MODES, &mut s.rumble);
         pick("input_mode", INPUT_MODES, &mut s.input_mode);
         if let Some(v) = kv.get("sharpen").and_then(|v| v.parse::<f32>().ok()) {
@@ -184,11 +195,11 @@ impl Settings {
              [graphics]\n\
              resolution={}\ndisplay_mode={}\npresent={}\naa={}\nmsaa={}\nshadows={}\nsharpen={:.2}\naniso={}\n\
              [performance]\n\
-             fps={}\n\
+             fps={}\npedestrians={}\n\
              [controls]\n\
              rumble={}\ninput_mode={}\n",
             self.resolution, self.display_mode, self.present, self.aa, self.msaa, self.shadows,
-            self.sharpen, self.aniso, self.fps, self.rumble, self.input_mode
+            self.sharpen, self.aniso, self.fps, self.pedestrians, self.rumble, self.input_mode
         );
         fs::write(ini_path(root), text)?;
         // the game's own settings file (what its F2 menu writes): the launcher's choices go there too, so the
@@ -225,6 +236,8 @@ impl Settings {
             ("PS3RECOMP_ANISO".into(), self.aniso.clone()),
         ];
         e.push(("PS3_RUMBLE".into(), self.rumble.clone()));
+        // always: run.sh and the packaged defaults now start from "reduced", so "normal" must be said
+        e.push(("DS_PEDESTRIANS".into(), self.pedestrians.clone()));
         if self.input_mode != "both" {
             e.push(("PS3_INPUT_MODE".into(), self.input_mode.clone()));
         }
