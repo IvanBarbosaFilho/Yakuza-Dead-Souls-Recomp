@@ -3807,6 +3807,28 @@ static void ds_task_poke(spu_context* ctx, const uint8_t* ls, uint32_t size)
     for (int i = 0; i < np; i++) if (off[i] < size) ((uint8_t*)ls)[off[i]] = val[i];
 }
 
+/* (Dead Souls) the MLAA buffer (EA 0x41C00000..0x42000000) transfers of the game's MLAA task, image 6:
+ * with the MLAA off (DS_SKIP_MLAA_BLITS=1: nothing on screen reads that buffer, and the poked stages
+ * write every tile back unchanged) they are skipped. DS_MLAA_SKIP_DMA=0 copies again (A/B). */
+int ds_mlaa_dma_skip(spu_context* ctx)
+{
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) {
+        const char* b = getenv("DS_SKIP_MLAA_BLITS"); const char* e = getenv("DS_MLAA_SKIP_DMA");
+        const int v = (b && *b == '1') && !(e && *e == '0');
+        int z = -1;
+        if (__atomic_compare_exchange_n(&on, &z, v, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) && v)
+            fprintf(stderr, "[ds] the MLAA task's buffer copies skipped (DS_MLAA_SKIP_DMA)\n");
+    }
+    if (!on) return 0;
+    if (ctx->resident_task == 6) return 1;
+    const uint32_t pc = ctx->pc & SPU_LS_MASK;
+    for (unsigned sl = 0; sl < SPU_RESIDENT_CODE_SLOTS; sl++)
+        if (ctx->resident_code[sl].image_id == 6 && pc >= ctx->resident_code[sl].lsa &&
+            pc < ctx->resident_code[sl].lsa + ctx->resident_code[sl].size) return 1;
+    return 0;
+}
+
 /* (Dead Souls) DS_TASK_PUTSTAT=<image>: every 5 s, how many bytes that image's code wrote back to main
  * memory, and how many of them differ from what was there (an image filter that changes nothing --
  * MLAA with no edges -- writes its tiles back unchanged). Called by the DMA PUT before the copy. */

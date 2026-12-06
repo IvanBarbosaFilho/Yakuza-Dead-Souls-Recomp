@@ -1173,6 +1173,13 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
         int rc;
         if (spu_jobrec_dma(spu, lsa, ea, size, cmd, &rc)) return rc;
     }
+    /* (Dead Souls) the game's MLAA task (image 6) with its work switched off (run.sh: DS_TASK_POKE +
+     * DS_SKIP_MLAA_BLITS) still moved its whole buffer through local store and back, unchanged
+     * (~0.7 GB/s each way, ~0.25 core in the heavy map): those copies complete without moving data */
+    if (__builtin_expect(ea - 0x41C00000ull < 0x400000ull, 0)) {
+        extern int ds_mlaa_dma_skip(spu_context*);
+        if (ds_mlaa_dma_skip(spu)) return 0;
+    }
     if (__builtin_expect(spu_dma_fast(), 1)) return mfc_do_transfer_lean(spu, lsa, ea, size, cmd);
     return mfc_do_transfer_raw(spu, lsa, ea, size, cmd);
 }
