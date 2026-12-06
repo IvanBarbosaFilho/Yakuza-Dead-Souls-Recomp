@@ -1228,8 +1228,8 @@ static void vk_gprof_collect(void)
     if (!s_gp.t_print) s_gp.t_print = now;
     if (now - s_gp.t_print < 5000000000ull || !s_gp.frames) return;   /* ps3_ft_now: ns */
     const double F = (double)s_gp.frames;
-    fprintf(stderr, "[gpu-prof] %llu frames, %llu batches: GPU busy %.2f ms/frame (%llu stamps dropped)\n",
-            s_gp.frames, s_gp.batches, s_gp.total_ms / F, s_gp.dropped);
+    fprintf(stderr, "[gpu-prof] %llu frames, %llu batches: GPU busy %.2f ms/frame (%llu stamps dropped) t=%lld\n",
+            s_gp.frames, s_gp.batches, s_gp.total_ms / F, s_gp.dropped, (long long)time(NULL));
     for (int r = 0; r < 24; r++) {
         int best = -1;
         for (u32 k = 0; k < s_gp.nk; k++) if (s_gp.kcnt[k] && (best < 0 || s_gp.kms[k] > s_gp.kms[best])) best = (int)k;
@@ -5016,6 +5016,7 @@ static void vk_cb_present(void* ud, u32 buffer_id)
           s_g.draws = 0;
           if (vk_window_ready()) vk_present_window();
           else {
+              if (!s_vk.windowed) vk_gprof_note_present();   /* (Dead Souls) GPU profiler without a window */
               vk_batch_flush();
               /* minimized, or (Dead Souls) no window at all (PS3RECOMP_VK_WINDOW=0, background tests):
                * keep the game's pace -- the menu flipped ~90 times a second windowless */

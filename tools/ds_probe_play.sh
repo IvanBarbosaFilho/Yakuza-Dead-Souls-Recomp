@@ -11,7 +11,7 @@ stamp=$(date +%Y%m%d-%H%M%S)
 OUT=$D/work/probe/$stamp
 mkdir -p "$OUT"
 rm -f work/logs/probe_funcmap.txt
-bash tools/ds_probe_session.sh "$OUT" > "$OUT/session.txt" 2>&1 &
+DS_PROBE_CALLGRAPH=${DS_PROBE_CALLGRAPH:-0} bash tools/ds_probe_session.sh "$OUT" > "$OUT/session.txt" 2>&1 &
 sp=$!
 # env -u IN_NIX_SHELL: run.sh must enter its own shell.nix (SDL2, Vulkan...), not this perf/python one
 # the instrumented module (build_module.py --pgo gen, work/build/m60pgo): F7 also writes the call counters
@@ -24,6 +24,7 @@ if ! ls "$OUT"/perf-*.data >/dev/null 2>&1; then kill $sp 2>/dev/null; echo "the
 wait $sp
 cp work/logs/last_run_err.txt "$OUT/game_err.txt"
 cp work/logs/probe_funcmap.txt "$OUT/" 2>/dev/null || echo "no function map (F7 was never pressed?)"
+for b in work/logs/probe_*.bin work/logs/probe_ent.txt work/logs/probe_ped.txt; do [ -f "$b" ] && mv "$b" "$OUT/"; done   # probe hooks' own records (cheats.cpp)
 data=$(ls "$OUT"/perf-*.data 2>/dev/null | head -1)
 if [ -n "$data" ] && [ -f "$OUT/probe_funcmap.txt" ]; then
   python3 -I tools/ds_probe_report.py "$data" "$OUT/game_err.txt" "$OUT/probe_funcmap.txt" > "$OUT/report.txt" 2>&1
