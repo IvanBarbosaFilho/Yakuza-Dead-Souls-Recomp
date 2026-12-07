@@ -700,8 +700,16 @@ int main(int argc, char** argv)
     /* The game module first: the lifted code's own registrations (SPU images, firmware modules,
      * hooks) run here, and everything below finds them. A missing or mismatched module is a
      * message and an exit (PS3_GAME_MODULE=<path>: another module file). */
+    /* (2026-12-07) the guest address space before the module: a thread the module's load starts can
+     * read guest memory at once, and with vm_base still NULL that read hit the raw guest address
+     * (seen once in Wine, the first start of a new exe: page fault reading 0x01363CC4 in vm_read32) */
+    if (!alloc_guest_vm()) {
+        fprintf(stderr, "ERROR: could not allocate the guest address space\n");
+        return 1;
+    }
     if (ps3_module_attach() != 0)
         return 3;
+    ps3_module_sync();   /* the module's copy of vm_base */
     /* PS3RECOMP_ENG_GPU_LIGHT: the SPU light job's pixel work moves to the GPU. */
     infamous2_gpu_light_install();
     infamous2_gpu_ssao_install();
@@ -732,11 +740,6 @@ int main(int argc, char** argv)
            ? "USER_INTERACTIVE for PPU/SPU/RSX threads (PS3_QOS=1)"
            : "left at the system default (PS3_QOS=1 raises it)");
 #endif
-
-    if (!alloc_guest_vm()) {
-        fprintf(stderr, "ERROR: could not allocate the guest address space\n");
-        return 1;
-    }
 
     uint32_t entry = ppu_load_elf(argv[1]);
     if (!entry) {

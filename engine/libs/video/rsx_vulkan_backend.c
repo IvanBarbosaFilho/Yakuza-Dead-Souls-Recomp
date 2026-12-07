@@ -2274,6 +2274,7 @@ static struct {
     u64             pc_last_new, pc_last_save;   /* ps3_ft_now()                    */
     unsigned long long hits, misses, rejected, stored, spv_ns, fp_ns;
     unsigned long long pipes, pipe_ns, saves, save_ns, stats_at;
+    u64             last_save_ns;                /* how long the last save took     */
     char            dir[VK_SC_PATH];
 } s_sc;
 
@@ -2673,6 +2674,7 @@ static void vk_sc_save_pipelines(u32 why)
     free(data);
     const u64 t1 = ps3_ft_now();
     s_sc.save_ns += t1 - t0;
+    __atomic_store_n(&s_sc.last_save_ns, t1 - t0, __ATOMIC_RELAXED);
     if (PS3_FT_ON()) ps3_ft_span(PS3_FT_COMPILE, 5, kb, why, t0, t1);
     vk_pw_save();                              /* (stutter) the recipes, when they changed */
 }
@@ -2699,6 +2701,23 @@ static void* vk_sc_save_thread(void* why)
     return NULL;
 }
 #endif
+/* (Dead Souls) the least time between two saves before shutdown: VK_SC_SAVE_GAP_NS, or 20x what the
+ * last save took, up to 2 minutes. A player's integrated-GPU cache had grown to 373 MB: each save
+ * (read the driver's data, hash, write) took ~2.5 s of a 4-core CPU and the 2 s rule wrote the whole
+ * file 27 times in 11 minutes (~10 GB). A small, fast cache keeps saving every 2 s; the save at
+ * shutdown is unchanged. PS3RECOMP_VK_SC_SAVE_GAP_MS=<n> sets the least gap (0 = the old 2 s rule). */
+static u64 vk_sc_save_gap(void)
+{
+    static long long fixed = -2;
+    if (__builtin_expect(fixed == -2, 0)) { const char* e = getenv("PS3RECOMP_VK_SC_SAVE_GAP_MS");
+        fixed = (e && *e) ? atoll(e) : -1; }
+    if (fixed == 0) return VK_SC_SAVE_GAP_NS;
+    u64 g = __atomic_load_n(&s_sc.last_save_ns, __ATOMIC_RELAXED) * 20u;
+    if (fixed > 0 && g < (u64)fixed * 1000000ull) g = (u64)fixed * 1000000ull;
+    if (g < VK_SC_SAVE_GAP_NS) g = VK_SC_SAVE_GAP_NS;
+    if (g > 120000000000ull) g = 120000000000ull;
+    return g;
+}
 static void vk_sc_save_async(u32 why)
 {
     if (__atomic_exchange_n(&s_sc_saving, 1, __ATOMIC_ACQ_REL)) return;
@@ -2777,7 +2796,7 @@ static VkResult vk_sc_create_pipeline(const VkGraphicsPipelineCreateInfo* gci,
     if (r == VK_SUCCESS && s_sc.pc && t1 - t0 > 1000000ull) {
         s_sc.pc_new++;
         s_sc.pc_last_new = t1;
-        if (s_sc.pc_new >= VK_SC_SAVE_EVERY && t1 - s_sc.pc_last_save >= VK_SC_SAVE_GAP_NS) {
+        if (s_sc.pc_new >= VK_SC_SAVE_EVERY && t1 - s_sc.pc_last_save >= vk_sc_save_gap()) {
             vk_sc_save_async(0);
             vk_sc_maybe_stats("periodic");
         }
@@ -2790,6 +2809,7 @@ static void vk_sc_tick(void)
 {
     vk_pa_frame();                             /* (stutter) vk_pipe_async.inc */
     if (!s_sc.pc_new || ps3_ft_now() - s_sc.pc_last_new < VK_SC_IDLE_NS) return;
+    if (ps3_ft_now() - s_sc.pc_last_save < vk_sc_save_gap()) return;
     vk_sc_save_async(1);
     vk_sc_maybe_stats("idle");
 }

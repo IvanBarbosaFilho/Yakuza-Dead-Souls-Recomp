@@ -181,6 +181,11 @@ impl Settings {
         pick("aniso", ANISO_MODES, &mut s.aniso);
         pick("fps", FPS_MODES, &mut s.fps);
         pick("pedestrians", PED_MODES, &mut s.pedestrians);
+        // the game's F2 menu (Cheats -> Pedestrians) remembers its choice in its settings.ini, and that wins in the
+        // game: show it here, so the page says what the game will do
+        if let Some(i) = game_ini_value("PS3_CHEAT_PEDESTRIANS").and_then(|v| v.parse::<f32>().ok()) {
+            if let Some(c) = PED_MODES.get(i as usize) { s.pedestrians = c.value.to_string(); }
+        }
         pick("rumble", RUMBLE_MODES, &mut s.rumble);
         pick("input_mode", INPUT_MODES, &mut s.input_mode);
         if let Some(v) = kv.get("sharpen").and_then(|v| v.parse::<f32>().ok()) {
@@ -221,6 +226,11 @@ impl Settings {
             ("PS3RECOMP_MSAA".into(), self.msaa.clone()),
         ];
         e.push(("PS3RECOMP_VK_FULLSCREEN".into(), if self.display_mode == "fullscreen" { "1" } else { "0" }.into()));
+        // (2026-12-07) the pedestrians as the F2 menu remembers them (0 normal, 1 reduced, 2 minimal): the game sets
+        // the remembered value after reading DS_PEDESTRIANS, so a player's old F2 "Reduced" undid the Low preset's
+        // "Minimal" at every start
+        let ped = PED_MODES.iter().position(|c| c.value == self.pedestrians).unwrap_or(1);
+        e.push(("PS3_CHEAT_PEDESTRIANS".into(), ped.to_string()));
         e
     }
 
@@ -275,6 +285,12 @@ pub fn game_ini_keys() -> Vec<String> {
             l.split_once('=').map(|(k, _)| k.trim().to_string())
         }).collect()
     }).unwrap_or_default()
+}
+
+/// One key's value in the game's settings file.
+fn game_ini_value(key: &str) -> Option<String> {
+    let t = fs::read_to_string(game_ini_path()).ok()?;
+    t.lines().filter_map(|l| l.split_once('=')).filter(|(k, _)| k.trim() == key).last().map(|(_, v)| v.trim().to_string())
 }
 
 /// Set these keys in the game's settings file, keeping every other line as it is.

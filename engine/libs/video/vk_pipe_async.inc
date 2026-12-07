@@ -51,7 +51,7 @@
  *       memory so the engine's own translations of those shaders do not go to
  *       the disk either. A recipe not used for 32 runs is dropped.
  *       PS3RECOMP_VK_PIPE_RECIPES=0: neither recorded nor read.
- *   PS3RECOMP_VK_PIPE_THREADS=<n>  workers (default: logical CPUs / 4, 1..4).
+ *   PS3RECOMP_VK_PIPE_THREADS=<n>  workers (default: logical CPUs / 4, 1..4; at least 2 from 4 CPUs).
  *
  * Same pipelines either way: a worker, the prewarm and the draw thread build
  * through the one vk_eng_variant_build from the same values, through the same
@@ -768,6 +768,9 @@ static void vk_pa_cfg_read(void)
     e = getenv("PS3RECOMP_VK_PIPE_THREADS");
     u32 n = (e && *e) ? (u32)atoi(e) : vk_pa_cpus() / 4u;
     if (!(e && *e) && n > 4u) n = 4u;
+    /* (Dead Souls) at least 2 on a 4-thread CPU: a player's 4-core Alder Lake-N had 1, its pipelines took
+     * up to ~195 ms each and the picture was held up to 561 ms while new ones were built */
+    if (!(e && *e) && n < 2u && vk_pa_cpus() >= 4u) n = 2u;
     /* the launcher's shader step (PS3RECOMP_VK_PREWARM_ONLY): nobody plays, so the prewarm gets
      * every CPU but two (the game keeps running at its title screen meanwhile) */
     { const char* po = getenv("PS3RECOMP_VK_PREWARM_ONLY");
@@ -1125,7 +1128,7 @@ static void vk_pa_frame(void)
         const u64 now = ps3_ft_now();
         s_sc.pc_new += nb;
         s_sc.pc_last_new = now;
-        if (s_sc.pc_new >= VK_SC_SAVE_EVERY && now - s_sc.pc_last_save >= VK_SC_SAVE_GAP_NS) {
+        if (s_sc.pc_new >= VK_SC_SAVE_EVERY && now - s_sc.pc_last_save >= vk_sc_save_gap()) {
             vk_sc_save_async(0);
             vk_sc_maybe_stats("periodic");
         }
