@@ -35,6 +35,7 @@ enum Tab {
 }
 
 struct App {
+    skip_launcher: bool,   // DS_SKIP_LAUNCHER (config::skip_launcher): Home's "Start directly"
     root: PathBuf,
     lay: layout::Layout,
     saved: Settings,
@@ -151,6 +152,7 @@ impl App {
         let root = lay.data.clone();
         let s = Settings::load(&root);
         let mut app = App {
+            skip_launcher: config::skip_launcher(),
             st_game: checks::game(&root),
             st_port: checks::port(&lay, &s.fps),
             st_saves: checks::saves(&lay),
@@ -213,6 +215,10 @@ impl App {
             app.upd_rx = Some(rx);
         }
         app.reload_log();
+        // the direct start (play_direct) ended with an error: say so here
+        if let Some(m) = STARTUP_EXIT.get().filter(|m| !m.is_empty()) {
+            app.last_exit = Some(m.clone());
+        }
         if let Some(m) = shortcut::ensure(&app.lay.data) {
             app.flash(&m);
         }
@@ -705,6 +711,26 @@ fn home(ui: &mut egui::Ui, app: &mut App) {
         if let Some(when) = last_session(&app.lay) {
             ui.add_space(2.0);
             ui.label(RichText::new(format!("Last session: {when}")).color(MUTED).size(14.0));
+        }
+        if app.st_game.ok {
+            ui.add_space(6.0);
+            let want = !app.skip_launcher;
+            let label = if want { "Start directly from now on" } else { "Show the launcher again" };
+            if ui.button(RichText::new(label).size(14.5)).clicked() {
+                match config::set_skip_launcher(want) {
+                    Ok(()) => {
+                        app.skip_launcher = want;
+                        app.flash(if want { "Next time the game starts directly. F2 -> Display brings the launcher back." }
+                                  else { "The launcher opens first again." });
+                    }
+                    Err(e) => app.flash(&format!("Could not save: {e}")),
+                }
+            }
+            ui.label(RichText::new(if app.skip_launcher {
+                "The launcher is skipped: opening the port starts the game. It still opens for an update or after a crash."
+            } else {
+                "Skips this window when you open the port. To bring it back: F2 -> Display -> Open the launcher at start."
+            }).color(MUTED).size(13.5));
         }
     });
     section(ui, "Your settings");
@@ -1531,6 +1557,45 @@ fn log(ui: &mut egui::Ui, app: &mut App) {
 }
 
 
+/// What the direct start (play_direct) has to tell the window ("" = nothing).
+static STARTUP_EXIT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The PLAY button's path without the window. None: the game ran and ended well (the launcher exits).
+/// Some(message): open the window (not ready, an update, an error).
+fn play_direct() -> Option<String> {
+    let lay = layout::Layout::detect(find_root());
+    let root = lay.data.clone();
+    let s = Settings::load(&root);
+    if !checks::game(&root).ok || !checks::port(&lay, &s.fps).ok {
+        return Some(String::new());
+    }
+    if let Some((false, _)) = verify::last_result(&root) {
+        return Some(String::new());
+    }
+    // a newer release: the window, to offer it (at most 3 s; offline the game just starts)
+    if lay.app.is_some() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let skip = update::skipped(&lay.data);
+        let japanese = lang::jp_ready(&lay);
+        std::thread::spawn(move || {
+            let _ = tx.send(update::check(japanese).ok().flatten().filter(|r| r.tag != skip));
+        });
+        if let Ok(Some(_)) = rx.recv_timeout(Duration::from_secs(3)) {
+            return Some(String::new());
+        }
+    }
+    let mut cmd = match lay.play_command(&s.fps, &s.env()) {
+        Ok(c) => c,
+        Err(e) => return Some(format!("Could not prepare the game: {e}")),
+    };
+    let st = match cmd.status() {
+        Ok(st) => st,
+        Err(e) => return Some(format!("Could not start the game: {e}")),
+    };
+    lay.archive_logs();
+    if st.success() { None } else { Some(format!("The game closed with an error ({st}). See the Log tab.")) }
+}
+
 fn main() -> eframe::Result {
     // headless helpers: --unfself <in> <out>, --install <disc> <patch> (tests and scripts)
     let a: Vec<String> = std::env::args().collect();
@@ -1613,6 +1678,15 @@ fn main() -> eframe::Result {
         for l in &g.log { println!("  {l}"); }
         if g.error.is_some() { std::process::exit(1); }
         return Ok(());
+    }
+    // (2026-12-07) DS_SKIP_LAUNCHER (Home's "Start directly"): the game starts without this window, as PLAY would.
+    // The window opens instead when the game is not ready, a newer release is out, or the game ends with an error.
+    // --launcher: the window, always.
+    if !a.iter().any(|x| x == "--launcher") && config::skip_launcher() {
+        match play_direct() {
+            None => return Ok(()),
+            Some(m) => { let _ = STARTUP_EXIT.set(m); }
+        }
     }
     // Linux / Steam Deck: the launcher's OpenGL path (EGL/GLX through glutin) fails on SteamOS inside
     // the AppImage ("NoGlutinConfigs ... provided display handle is not supported"), and so does wgpu's

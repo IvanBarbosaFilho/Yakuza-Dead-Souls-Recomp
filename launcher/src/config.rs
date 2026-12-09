@@ -246,6 +246,8 @@ impl Settings {
             ("PS3RECOMP_ANISO".into(), self.aniso.clone()),
         ];
         e.push(("PS3_RUMBLE".into(), self.rumble.clone()));
+        // the port's version, for the game's F2 > About
+        e.push(("DS_PORT_VERSION".into(), env!("CARGO_PKG_VERSION").into()));
         // always: run.sh and the packaged defaults now start from "reduced", so "normal" must be said
         e.push(("DS_PEDESTRIANS".into(), self.pedestrians.clone()));
         if self.input_mode != "both" {
@@ -285,6 +287,15 @@ pub fn game_ini_keys() -> Vec<String> {
             l.split_once('=').map(|(k, _)| k.trim().to_string())
         }).collect()
     }).unwrap_or_default()
+}
+
+/// (2026-12-07) DS_SKIP_LAUNCHER=1 in the game's settings file: the launcher starts the game without its window
+/// (main.rs). Home's "Start directly" sets it; the game's F2 menu (Display -> Open the launcher at start) clears it.
+pub fn skip_launcher() -> bool {
+    game_ini_value("DS_SKIP_LAUNCHER").map(|v| v == "1").unwrap_or(false)
+}
+pub fn set_skip_launcher(on: bool) -> std::io::Result<()> {
+    update_game_ini(&[("DS_SKIP_LAUNCHER".to_string(), if on { "1" } else { "0" }.to_string())])
 }
 
 /// One key's value in the game's settings file.

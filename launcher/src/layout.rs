@@ -207,7 +207,7 @@ impl Layout {
         };
         // through the bundle's loader: its glibc and libraries, the host's GPU drivers
         #[cfg(not(windows))]
-        let ldso = std::env::var("KZ_LDSO").unwrap_or_else(|_| app.join("usr/lib/ld-linux-x86-64.so.2").display().to_string());
+        let ldso = std::env::var("KZ_LDSO").unwrap_or_else(|_| app.join("usr/lib/glibc/ld-linux-x86-64.so.2").display().to_string());
         #[cfg(not(windows))]
         let libpath = std::env::var("KZ_LIBPATH").unwrap_or_else(|_| app.join("usr/lib").display().to_string());
         #[cfg(not(windows))]

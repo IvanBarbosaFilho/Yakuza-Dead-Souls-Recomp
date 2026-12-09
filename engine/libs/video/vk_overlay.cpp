@@ -163,6 +163,7 @@ enum {
     V_GAME_MODS,              /* [mods] */
     V_FOV,                    /* (dofov) the title's field of view (cheats.cpp), live */
     V_MSAA, V_ALPHA_AA,       /* [aa] read at start (rsx_vulkan_backend.c vk_msaa.inc, rsx_fp_apply_alpha_aa) */
+    V_SKIP_LAUNCHER,          /* (Dead Souls) 1: the launcher starts the game without its window (launcher main.rs) */
     V_N
 };
 static const char* const kVar[V_N] = {
@@ -179,6 +180,7 @@ static const char* const kVar[V_N] = {
     "PS3_GAME_MODS",                                  /* [mods] read once, at start */
     "PS3_FOV",                                        /* (dofov) percent of the game's field of view */
     "PS3RECOMP_MSAA", "PS3RECOMP_ALPHA_AA",           /* [aa] read once, at start */
+    "DS_SKIP_LAUNCHER",                               /* read by the launcher, at its start */
 };
 /* Plain arrays: filled during this file's dynamic initialisation, before
  * main (zero-initialised storage exists before any of it runs). */
@@ -566,6 +568,7 @@ static int   s_hud_corner = 0;            /* 0 top left, 1 top right, 2 bottom l
 static float s_hud_opacity = 0.55f;
 static bool  s_hud_graph = false;
 static bool  s_hud_cpu = false;
+static bool  s_skip_launcher = false;   /* DS_SKIP_LAUNCHER (the launcher reads it; the Display page sets it) */
 static int   s_tab, s_tab_want = -1;     /* the menu's page; one to switch to */
 static int   s_ntabs = 5;                /* pages in draw_menu's list (L1/R1 wrap round it) */
 static volatile int  s_quit_ask;         /* 1 open the confirmation, 2 showing */
@@ -1971,6 +1974,7 @@ extern "C" void vk_overlay_attach(const vk_overlay_attach_info* info)
       if (e && *e) { float v = (float)atof(e); s_hud_opacity = v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; } }
     { const char* e = getenv("PS3_OVERLAY_HUD_GRAPH"); if (e && *e) s_hud_graph = strcmp(e, "0") != 0; }
     { const char* e = getenv("PS3_OVERLAY_HUD_CPU"); if (e && *e) s_hud_cpu = strcmp(e, "0") != 0; }
+    { const char* e = getenv(kVar[V_SKIP_LAUNCHER]); s_skip_launcher = e && *e == '1'; }
     { const char* e = getenv("PS3_OVERLAY_PAD"); s_pad_chord = !(e && e[0] == '0'); }
     vk_ov_theme_select(vk_ov_theme_parse(getenv(kVar[V_THEME])));   /* [theme] default Hero */
     ps3_setting_register("PS3_OVERLAY_THEME", theme_apply);

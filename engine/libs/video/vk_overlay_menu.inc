@@ -397,6 +397,10 @@ static void page_display(Rows& R)
         .d("Borderless. Also Alt+Enter or F11.").c(0).live(V_FULLSCREEN);
     mrow_toggle(R, "capture", "Capture-friendly window", s_ui.capture, [](bool on) { s_ui.capture = on; apply_setting(V_CAPTURE, on ? "1" : "0"); })
         .d("Lets Lossless Scaling and OBS grab the game.").c(0).live(V_CAPTURE);
+    mrow_toggle(R, "launcher", "Open the launcher at start", !s_skip_launcher,
+                [](bool on) { s_skip_launcher = !on; set_value(V_SKIP_LAUNCHER, "%d", on ? 0 : 1); })
+        .d("Off: the game starts directly (launcher Home: Start directly).").c(0).var(V_SKIP_LAUNCHER)
+        .st(s_skip_launcher ? "Now: the next start skips the launcher." : "Now: the launcher opens first.");
     { MRow& r = mrow_choice(R, "aspect", "Aspect ratio", vs({ "16:9", "Auto", "21:9", "32:9", "16:10" }), s_ui.aspect,
                             [](int i) { s_ui.aspect = i; apply_setting(V_ASPECT, kAspect[i]); });
       if (s_ui.aspect < 0) { const char* e = getenv(kVar[V_ASPECT]); r.vtext = e ? e : "?"; }
@@ -414,7 +418,7 @@ static void page_display(Rows& R)
       const double hh = 2.0 * atan(tan(vv * 0.5) * (16.0 / 9.0) * (double)vk_postfx_aspect_k());
       r.st(have ? sfmt("The free camera now sees %.0f\xC2\xB0 across, %.0f\xC2\xB0 up and down.", hh * 57.29578, vv * 57.29578)
                 : std::string("Not in this build (its lift has no camera hooks)."), !have); }
-    mrow_choice(R, "theme", "Menu theme", vs({ "Hero", "Infamous" }), vk_ov_theme_red(),
+    mrow_choice(R, "theme", "Menu theme", vs({ "Blue", "Red" })   /* (Dead Souls) the values stay hero / infamous */, vk_ov_theme_red(),
                 [](int i) { apply_setting(V_THEME, i ? "infamous" : "hero"); })
         .d("Blue or red menu colours.").c(0).live(V_THEME);
 }
@@ -719,7 +723,7 @@ static void page_mods(Rows& R)
       const bool restart = have && !s_census && ps3_game_mods_restart_needed();
       mrow_toggle(R, "mods", "Use mods", use, [](bool on) { apply_setting(V_GAME_MODS, on ? "1" : "0"); })
           .d("Turn all game mods on or off.").start(V_GAME_MODS).off(!have)
-          .st(!have ? "No mods folder: start with \"Play inFAMOUS 2\" (or set PS3_GAME_MODS_DIR)."
+          .st(!have ? "No mods folder: start the game from the launcher (or set PS3_GAME_MODS_DIR)."
                     : restart ? "The mods differ from this session: they apply after a restart." : "", !have || restart);
       if (restart && ps3_host_can_restart())
           mrow_action(R, "restart", "Restart to apply", "Restart", [] { s_restart_ask = 1; })
@@ -857,7 +861,7 @@ static void page_update(Rows& R)
         MRow& r = mrow_action(R, "check", "Updates", "Check now", [] {});
         r.off(true).d(by && !strcmp(by, "recomplauncher") ? "RecompLauncher installs each new release by itself."
                       : by && !strcmp(by, "git") ? "A git clone: \"git pull\", then Setup.exe builds it."
-                      : "Start the game with \"Play inFAMOUS 2\" from a Setup folder to get updates here.");
+                      : "The launcher checks for new releases each time it opens.");
         return;
     }
     static UpdateStatus v;
@@ -986,8 +990,11 @@ static void page_about(Rows& R)
     char ver[96] = "";
     { std::lock_guard<std::mutex> g(s_upd_lock);
       if (s_upd_have) snprintf(ver, sizeof ver, "%s", s_upd.installed); }
-    mrow_info(R, "port", "inFAMOUS 2 PC port", ver);
-    mrow_info(R, "by", "by Sami Enazi");
+    /* (Dead Souls) the version the launcher passes (DS_PORT_VERSION, launcher config.rs) */
+    if (!ver[0]) { const char* e = getenv("DS_PORT_VERSION"); if (e && *e) snprintf(ver, sizeof ver, "v%.40s", e); }
+    mrow_info(R, "port", "Yakuza: Dead Souls PC port", ver);
+    mrow_info(R, "by", "by Ivan");
+    mrow_info(R, "engine", "Engine: ps3recomp, from the inFAMOUS 2 port by Sami Enazi");
     mrow_action(R, "page", "Project page", "Open", [] { about_open_url(ABOUT_PROJECT_URL); })
         .d("Opens in your browser.").st(std::string(ABOUT_PROJECT_URL).substr(8));
     if (!f.support_url.empty()) {
@@ -995,10 +1002,8 @@ static void page_about(Rows& R)
         mrow_action(R, "support", "Support the developer", "Open", [url] { about_open_url(url); })
             .d("Opens in your browser.").st(url.substr(8));
     }
-    if (f.supporters.empty()) {
-        mrow_head(R, "#sup", "Supporters");
-        mrow_head(R, "#nolist", "No list yet");
-    } else {
+    /* (Dead Souls) no supporters.json is fetched here: no empty "Supporters" section */
+    if (!f.supporters.empty()) {
         mrow_head(R, "#sup", "Supporters: thank you");
         for (size_t i = 0; i < f.supporters.size(); i++)
             mrow_info(R, sfmt("sup:%d", (int)i).c_str(), f.supporters[i]).d("Thank you.").compact = true;

@@ -103,14 +103,26 @@ done
 [ $bad = 0 ] || { echo "a bundled file needs a library that is neither bundled nor a host runtime library"; exit 1; }
 echo "   $(ls "$APP/usr/lib" | wc -l) libraries"
 
+# glibc and libstdc++ in folders of their own, with their versions: AppRun uses the host's when they are as new
+# or newer (the host's GPU drivers are built for them: Fedora 45's Mesa wants GLIBC_2.44, and the bundle's older
+# libm/libstdc++ ahead of the host's left Vulkan with no device), and the bundle's otherwise.
+mkdir -p "$APP/usr/lib/glibc" "$APP/usr/lib/cxx"
+for n in ld-linux-x86-64.so.2 libc.so.6 libm.so.6 libmvec.so.1 libdl.so.2 librt.so.1 libpthread.so.0 libresolv.so.2 \
+         libutil.so.1 libanl.so.1 libnsl.so.1 libBrokenLocale.so.1 libc_malloc_debug.so.0 libnss_*.so.2; do
+  for f in "$APP"/usr/lib/$n; do [ -e "$f" ] && mv "$f" "$APP/usr/lib/glibc/"; done
+done
+for n in libstdc++.so.6 libgcc_s.so.1; do [ -e "$APP/usr/lib/$n" ] && mv "$APP/usr/lib/$n" "$APP/usr/lib/cxx/"; done
+grep -ao 'GLIBC_2\.[0-9]*' "$APP/usr/lib/glibc/libc.so.6" | sort -uV | tail -1 | sed 's/GLIBC_//' > "$APP/usr/lib/glibc/VERSION"
+grep -ao 'GLIBCXX_3\.4\.[0-9]*' "$APP/usr/lib/cxx/libstdc++.so.6" | sort -uV | tail -1 | sed 's/GLIBCXX_//' > "$APP/usr/lib/cxx/VERSION"
+echo "   glibc $(cat "$APP/usr/lib/glibc/VERSION"), libstdc++ $(cat "$APP/usr/lib/cxx/VERSION") (the host's when as new or newer)"
+
 echo "== launchers"
 cat > "$APP/AppRun" <<'EOF'
 #!/bin/bash
-# Everything runs through the bundle's ld-linux with the bundle's libraries first and the host's
-# library folders after them (for the GPU drivers and their GL/Vulkan loaders).
+# Everything runs through one ld-linux (the bundle's, or the host's when its glibc is as new or newer)
+# with the bundle's libraries first and the host's library folders after them (GPU drivers, GL/Vulkan loaders).
 HERE=$(dirname "$(readlink -f "$0")")
 export KZ_APPDIR="$HERE"
-export KZ_LDSO="$HERE/usr/lib/ld-linux-x86-64.so.2"
 HOST=/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu:/usr/lib64:/lib64:/usr/lib:/lib:/run/opengl-driver/lib
 # the bundle's ld-linux does not read the host's ld.so.cache: add the folders the host lists (drivers that
 # live elsewhere, e.g. /usr/lib64/nvidia), after the usual ones
@@ -120,7 +132,29 @@ for c in /etc/ld.so.conf /etc/ld.so.conf.d/*.conf; do
     case $d in /*) [ -d "$d" ] && case ":$HOST:" in *":$d:"*) ;; *) HOST="$HOST:$d" ;; esac ;; esac
   done < "$c"
 done
-export KZ_LIBPATH="$HERE/usr/lib:$HOST"
+# glibc and libstdc++: the host's when they are as new as the bundle's or newer (its GPU drivers are built
+# for them; older copies ahead of them leave Vulkan with no device), the bundle's otherwise. The host's
+# ld-linux must sit next to its libc (NixOS's /lib64 one is nix-ld's stub). KZ_GLIBC=bundle|host forces it.
+ver_ge() { [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" = "$2" ]; }
+KZ_LDSO="$HERE/usr/lib/glibc/ld-linux-x86-64.so.2"; LIBC_DIRS="$HERE/usr/lib/glibc:$HERE/usr/lib/cxx:"
+if [ "${KZ_GLIBC:-}" != bundle ]; then
+  for d in ${HOST//:/ }; do
+    [ -e "$d/libc.so.6" ] && [ -e "$d/ld-linux-x86-64.so.2" ] || continue
+    hv=$(grep -ao 'GLIBC_2\.[0-9]*' "$d/libc.so.6" | sort -uV | tail -1); hv=${hv#GLIBC_}
+    if [ "${KZ_GLIBC:-}" = host ] || { [ -n "$hv" ] && ver_ge "$hv" "$(cat "$HERE/usr/lib/glibc/VERSION")"; }; then
+      KZ_LDSO="$d/ld-linux-x86-64.so.2"; LIBC_DIRS="$HERE/usr/lib/cxx:"
+      for e in ${HOST//:/ }; do   # libstdc++: the host's too, when as new or newer
+        [ -e "$e/libstdc++.so.6" ] || continue
+        cv=$(grep -ao 'GLIBCXX_3\.4\.[0-9]*' "$e/libstdc++.so.6" | sort -uV | tail -1); cv=${cv#GLIBCXX_}
+        [ -n "$cv" ] && ver_ge "$cv" "$(cat "$HERE/usr/lib/cxx/VERSION")" && LIBC_DIRS=""
+        break
+      done
+    fi
+    break
+  done
+fi
+export KZ_LDSO
+export KZ_LIBPATH="$LIBC_DIRS$HERE/usr/lib:$HOST"
 # no GL/EGL or Vulkan loader of the host's (NixOS): the bundle's (usr/lib/fallback), after the host's
 has() { local IFS=:; for d in $HOST; do [ -e "$d/$1" ] && return 0; done; return 1; }
 if ! has libEGL.so.1 || ! has libvulkan.so.1; then export KZ_LIBPATH="$KZ_LIBPATH:$HERE/usr/lib/fallback"; fi
